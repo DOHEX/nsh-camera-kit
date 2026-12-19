@@ -274,6 +274,38 @@ pub enum ExposureMode {
     Locked,
 }
 
+/// Hardware video stabilization preference or effective mode for a `CameraSession`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+#[non_exhaustive]
+pub enum StabilizationMode {
+    /// Video stabilization is disabled.
+    #[default]
+    Off,
+    /// Platform chooses an appropriate supported stabilization mode automatically.
+    Auto,
+    /// Standard low-latency video stabilization.
+    Standard,
+    /// Stronger cinematic stabilization when supported by the active device.
+    Cinematic,
+}
+
+/// Normalized sensor point-of-interest coordinate with `x` and `y` in `[0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct NormalizedPoint {
+    /// Horizontal normalized coordinate in `[0.0, 1.0]`.
+    pub x: f64,
+    /// Vertical normalized coordinate in `[0.0, 1.0]`.
+    pub y: f64,
+}
+
+impl NormalizedPoint {
+    /// Creates a [`NormalizedPoint`] from normalized `x` and `y` coordinates.
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+
 /// Cause of a `CameraSession` entering or leaving [`CameraSessionState::Interrupted`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
 #[non_exhaustive]
@@ -349,8 +381,116 @@ impl CameraInterruptedEvent {
     }
 }
 
+/// Notification payload emitted when a `CameraSession`'s runtime hardware controls change.
+#[derive(Debug, Clone, Copy, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct CameraControlsEvent {
+    /// Applied hardware zoom factor.
+    pub zoom: f64,
+    /// Active [`TorchMode`].
+    pub torch: TorchMode,
+    /// Applied normalized torch intensity level in `[0.0, 1.0]`.
+    pub torch_level: f64,
+    /// Applied exposure compensation in EV stops.
+    pub exposure_bias: f64,
+    /// Active [`FocusMode`].
+    pub focus_mode: FocusMode,
+    /// Active [`ExposureMode`].
+    pub exposure_mode: ExposureMode,
+    /// Active normalized focus point-of-interest, if one has been set.
+    pub focus_point: Option<NormalizedPoint>,
+    /// Active normalized exposure point-of-interest, if one has been set.
+    pub exposure_point: Option<NormalizedPoint>,
+    /// Effective [`StabilizationMode`] currently applied to capture.
+    pub stabilization: StabilizationMode,
+}
+
+impl Default for CameraControlsEvent {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            torch: TorchMode::Off,
+            torch_level: 0.0,
+            exposure_bias: 0.0,
+            focus_mode: FocusMode::ContinuousAuto,
+            exposure_mode: ExposureMode::ContinuousAuto,
+            focus_point: None,
+            exposure_point: None,
+            stabilization: StabilizationMode::Off,
+        }
+    }
+}
+
+impl CameraControlsEvent {
+    pub(crate) fn clamp_ordered(value: f64, a: f64, b: f64) -> f64 {
+        let low = a.min(b);
+        let high = a.max(b);
+        if low.is_finite() && high.is_finite() {
+            value.clamp(low, high)
+        } else {
+            value
+        }
+    }
+
+    pub(crate) fn set_torch_state(&mut self, mode: TorchMode) {
+        self.torch = mode;
+        self.torch_level = match mode {
+            TorchMode::Off => 0.0,
+            TorchMode::On => 1.0,
+        };
+    }
+
+    pub(crate) fn set_torch_level_state(&mut self, level: f64) {
+        let clamped = level.clamp(0.0, 1.0);
+        self.torch_level = clamped;
+        self.torch = if clamped > 0.0 {
+            TorchMode::On
+        } else {
+            TorchMode::Off
+        };
+    }
+
+    pub(crate) fn set_focus_mode_state(&mut self, mode: FocusMode) {
+        self.focus_mode = mode;
+        if mode == FocusMode::ContinuousAuto {
+            self.focus_point = None;
+        }
+    }
+
+    pub(crate) fn set_exposure_mode_state(&mut self, mode: ExposureMode) {
+        self.exposure_mode = mode;
+        if mode == ExposureMode::ContinuousAuto {
+            self.exposure_point = None;
+        }
+    }
+
+    pub(crate) fn clamp_for_device(&mut self, device: &CameraDevice) {
+        self.zoom = Self::clamp_ordered(self.zoom, device.min_zoom, device.max_zoom);
+        if !device.has_torch {
+            self.set_torch_state(TorchMode::Off);
+        } else if !device.supports_torch_level {
+            self.set_torch_state(self.torch);
+        }
+        if !device.supports_focus_point {
+            self.focus_point = None;
+        }
+        if !device.supports_exposure_point {
+            self.exposure_point = None;
+        }
+        self.exposure_bias = match device.exposure_bias_range {
+            Some(range) if range.min.is_finite() && range.max.is_finite() => {
+                Self::clamp_ordered(self.exposure_bias, range.min, range.max)
+            }
+            _ => 0.0,
+        };
+        if !device.supports_stabilization {
+            self.stabilization = StabilizationMode::Off;
+        }
+    }
+}
+
 /// Unified event emitted to Rust subscribers registered on a `CameraSession`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum CameraSessionEvent {
     /// Lifecycle state transitioned.
@@ -359,4 +499,6 @@ pub enum CameraSessionEvent {
     Error(CameraErrorEvent),
     /// Interruption began or ended.
     Interrupted(CameraInterruptedEvent),
+    /// Runtime hardware controls or effective stabilization changed.
+    Controls(CameraControlsEvent),
 }

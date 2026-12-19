@@ -15,8 +15,9 @@ use crate::backend::{
 };
 use crate::error::{CameraError, CameraErrorKind};
 use crate::types::{
-    Authorization, CameraDevice, CameraFacing, CameraFormat, ExposureBiasRange, InterruptionReason,
-    Lens,
+    Authorization, CameraControlsEvent, CameraDevice, CameraFacing, CameraFormat,
+    ExposureBiasRange, ExposureMode, FocusMode, InterruptionReason, Lens, NormalizedPoint,
+    StabilizationMode, TorchMode,
 };
 
 /// NSH fake name registered by `nsh-camera-kit` for headless `nsh test` runs.
@@ -61,6 +62,24 @@ pub struct FakeActiveCapture {
     pub fps: f64,
     /// Whether capture is currently in the warm paused state.
     pub paused: bool,
+    /// Active hardware zoom factor applied to this capture.
+    pub zoom: f64,
+    /// Active hardware [`TorchMode`] applied to this capture.
+    pub torch: TorchMode,
+    /// Active normalized torch intensity level applied to this capture.
+    pub torch_level: f64,
+    /// Active exposure bias (EV) applied to this capture.
+    pub exposure_bias: f64,
+    /// Active [`FocusMode`] applied to this capture.
+    pub focus_mode: FocusMode,
+    /// Active [`ExposureMode`] applied to this capture.
+    pub exposure_mode: ExposureMode,
+    /// Active normalized focus point-of-interest applied to this capture.
+    pub focus_point: Option<NormalizedPoint>,
+    /// Active normalized exposure point-of-interest applied to this capture.
+    pub exposure_point: Option<NormalizedPoint>,
+    /// Effective [`StabilizationMode`] applied to this capture.
+    pub stabilization: StabilizationMode,
 }
 
 struct ActiveCaptureEntry {
@@ -69,6 +88,7 @@ struct ActiveCaptureEntry {
     format: CameraFormat,
     fps: f64,
     paused: bool,
+    controls: CameraControlsEvent,
     observer: SessionEventObserver,
 }
 
@@ -88,8 +108,8 @@ struct FakeCaptureHandle {
     state: Arc<Mutex<FakeCameraState>>,
 }
 
-impl CaptureHandle for FakeCaptureHandle {
-    fn set_paused(&self, paused: bool) -> BackendFuture<Result<(), CameraError>> {
+impl FakeCaptureHandle {
+    fn with_entry_mut(&self, update: impl FnOnce(&mut ActiveCaptureEntry)) {
         let mut state = self
             .state
             .lock()
@@ -99,8 +119,14 @@ impl CaptureHandle for FakeCaptureHandle {
             .iter_mut()
             .find(|entry| entry.id == self.id)
         {
-            entry.paused = paused;
+            update(entry);
         }
+    }
+}
+
+impl CaptureHandle for FakeCaptureHandle {
+    fn set_paused(&self, paused: bool) -> BackendFuture<Result<(), CameraError>> {
+        self.with_entry_mut(|entry| entry.paused = paused);
         Box::pin(ready(Ok(())))
     }
 
@@ -108,11 +134,20 @@ impl CaptureHandle for FakeCaptureHandle {
         &self,
         format: CameraFormat,
         fps: f64,
-    ) -> BackendFuture<Result<(), CameraError>> {
+        stabilization: StabilizationMode,
+    ) -> BackendFuture<Result<StabilizationMode, CameraError>> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let device_id = state
+            .active_captures
+            .iter()
+            .find(|entry| entry.id == self.id)
+            .map(|entry| entry.device_id.clone());
+        let effective = device_id.as_deref().map_or(StabilizationMode::Off, |id| {
+            state.effective_stabilization_for(id, stabilization)
+        });
         if let Some(entry) = state
             .active_captures
             .iter_mut()
@@ -120,7 +155,60 @@ impl CaptureHandle for FakeCaptureHandle {
         {
             entry.format = format;
             entry.fps = fps;
+            entry.controls.stabilization = effective;
         }
+        Box::pin(ready(Ok(effective)))
+    }
+
+    fn effective_stabilization(&self) -> StabilizationMode {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .active_captures
+            .iter()
+            .find(|entry| entry.id == self.id)
+            .map_or(StabilizationMode::Off, |entry| entry.controls.stabilization)
+    }
+
+    fn set_zoom(&self, zoom: f64) -> BackendFuture<Result<f64, CameraError>> {
+        self.with_entry_mut(|entry| entry.controls.zoom = zoom);
+        Box::pin(ready(Ok(zoom)))
+    }
+
+    fn set_torch(&self, mode: TorchMode) -> BackendFuture<Result<(), CameraError>> {
+        self.with_entry_mut(|entry| entry.controls.set_torch_state(mode));
+        Box::pin(ready(Ok(())))
+    }
+
+    fn set_torch_level(&self, level: f64) -> BackendFuture<Result<f64, CameraError>> {
+        self.with_entry_mut(|entry| entry.controls.set_torch_level_state(level));
+        Box::pin(ready(Ok(level)))
+    }
+
+    fn set_exposure_bias(&self, ev: f64) -> BackendFuture<Result<f64, CameraError>> {
+        self.with_entry_mut(|entry| entry.controls.exposure_bias = ev);
+        Box::pin(ready(Ok(ev)))
+    }
+
+    fn set_focus_mode(&self, mode: FocusMode) -> BackendFuture<Result<(), CameraError>> {
+        self.with_entry_mut(|entry| entry.controls.set_focus_mode_state(mode));
+        Box::pin(ready(Ok(())))
+    }
+
+    fn set_exposure_mode(&self, mode: ExposureMode) -> BackendFuture<Result<(), CameraError>> {
+        self.with_entry_mut(|entry| entry.controls.set_exposure_mode_state(mode));
+        Box::pin(ready(Ok(())))
+    }
+
+    fn focus_at(&self, point: NormalizedPoint) -> BackendFuture<Result<(), CameraError>> {
+        self.with_entry_mut(|entry| entry.controls.focus_point = Some(point));
+        Box::pin(ready(Ok(())))
+    }
+
+    fn expose_at(&self, point: NormalizedPoint) -> BackendFuture<Result<(), CameraError>> {
+        self.with_entry_mut(|entry| entry.controls.exposure_point = Some(point));
         Box::pin(ready(Ok(())))
     }
 
@@ -186,6 +274,23 @@ impl FakeCameraState {
             .collect()
     }
 
+    fn effective_stabilization_for(
+        &self,
+        device_id: &str,
+        requested: StabilizationMode,
+    ) -> StabilizationMode {
+        let supports_stab = self
+            .devices
+            .iter()
+            .find(|device| device.id == device_id)
+            .is_some_and(|device| device.supports_stabilization);
+        if supports_stab {
+            requested
+        } else {
+            StabilizationMode::Off
+        }
+    }
+
     fn open_capture_locked(
         &mut self,
         state_arc: &Arc<Mutex<FakeCameraState>>,
@@ -195,6 +300,11 @@ impl FakeCameraState {
         if let Some(error) = self.start_error.clone() {
             return Err(error);
         }
+        let controls = CameraControlsEvent {
+            stabilization: self
+                .effective_stabilization_for(&request.device_id, request.stabilization),
+            ..CameraControlsEvent::default()
+        };
         let id = self.next_capture_id;
         self.next_capture_id = id.wrapping_add(1);
         self.active_captures.push(ActiveCaptureEntry {
@@ -203,6 +313,7 @@ impl FakeCameraState {
             format: request.format,
             fps: request.fps,
             paused: false,
+            controls,
             observer,
         });
         Ok(Arc::new(FakeCaptureHandle {
@@ -492,6 +603,15 @@ impl FakeCamera {
                 format: entry.format,
                 fps: entry.fps,
                 paused: entry.paused,
+                zoom: entry.controls.zoom,
+                torch: entry.controls.torch,
+                torch_level: entry.controls.torch_level,
+                exposure_bias: entry.controls.exposure_bias,
+                focus_mode: entry.controls.focus_mode,
+                exposure_mode: entry.controls.exposure_mode,
+                focus_point: entry.controls.focus_point,
+                exposure_point: entry.controls.exposure_point,
+                stabilization: entry.controls.stabilization,
             })
             .collect()
     }

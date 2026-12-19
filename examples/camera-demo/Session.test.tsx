@@ -5,7 +5,7 @@ const FAKE = "nsh-camera-kit/camera";
 test("CameraSession start enforces ADR 0006 authorization errors without prompting", async () => {
   const app = await open("./SessionHarness.tsx");
   await app.waitFor(
-    "text:snap:state=idle|dev=none|fmt=none|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=idle|dev=none|fmt=none|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
   );
 
   await app.press("id:start-btn");
@@ -44,7 +44,7 @@ test("CameraSession covers lifecycle, explicit format, switchDevice, idempotent 
   await app.press("id:start-btn");
   await app.waitFor("text:action:start:ok");
   await app.waitFor(
-    "text:snap:state=running|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=running|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
   );
   expect(await app.fake(FAKE, "activeCaptures")).toEqual([
     {
@@ -52,13 +52,22 @@ test("CameraSession covers lifecycle, explicit format, switchDevice, idempotent 
       format: { width: 1280, height: 720, minFps: 15, maxFps: 60 },
       fps: 60,
       paused: false,
+      zoom: 1,
+      torch: "off",
+      torchLevel: 0,
+      exposureBias: 0,
+      focusMode: "continuousAuto",
+      exposureMode: "continuousAuto",
+      focusPoint: null,
+      exposurePoint: null,
+      stabilization: "off",
     },
   ]);
 
   await app.press("id:pause-btn");
   await app.waitFor("text:action:pause:ok");
   await app.waitFor(
-    "text:snap:state=paused|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=paused|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
   );
   expect(await app.fake(FAKE, "activeCaptures")).toEqual([
     {
@@ -66,19 +75,28 @@ test("CameraSession covers lifecycle, explicit format, switchDevice, idempotent 
       format: { width: 1280, height: 720, minFps: 15, maxFps: 60 },
       fps: 60,
       paused: true,
+      zoom: 1,
+      torch: "off",
+      torchLevel: 0,
+      exposureBias: 0,
+      focusMode: "continuousAuto",
+      exposureMode: "continuousAuto",
+      focusPoint: null,
+      exposurePoint: null,
+      stabilization: "off",
     },
   ]);
 
   await app.press("id:resume-btn");
   await app.waitFor("text:action:resume:ok");
   await app.waitFor(
-    "text:snap:state=running|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=running|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
   );
 
   await app.press("id:config-explicit-btn");
   await app.waitFor("text:action:configure-explicit:ok");
   await app.waitFor(
-    "text:snap:state=running|dev=fake-back|fmt=1920x1080@15-30|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=running|dev=fake-back|fmt=1920x1080@15-30|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
   );
   expect(await app.fake(FAKE, "activeCaptures")).toEqual([
     {
@@ -86,6 +104,15 @@ test("CameraSession covers lifecycle, explicit format, switchDevice, idempotent 
       format: { width: 1920, height: 1080, minFps: 15, maxFps: 30 },
       fps: 24,
       paused: false,
+      zoom: 1,
+      torch: "off",
+      torchLevel: 0,
+      exposureBias: 0,
+      focusMode: "continuousAuto",
+      exposureMode: "continuousAuto",
+      focusPoint: null,
+      exposurePoint: null,
+      stabilization: "off",
     },
   ]);
 
@@ -98,13 +125,13 @@ test("CameraSession covers lifecycle, explicit format, switchDevice, idempotent 
   await app.press("id:switch-front-btn");
   await app.waitFor("text:action:switch-front:ok");
   await app.waitFor(
-    "text:snap:state=running|dev=fake-front|fmt=1280x720@15-30|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=running|dev=fake-front|fmt=1280x720@15-30|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
   );
 
   await app.press("id:stop-btn");
   await app.waitFor("text:action:stop:ok");
   await app.waitFor(
-    "text:snap:state=idle|dev=none|fmt=none|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=idle|dev=none|fmt=none|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
   );
   expect(await app.fake(FAKE, "activeCaptures")).toEqual([]);
 
@@ -115,7 +142,7 @@ test("CameraSession covers lifecycle, explicit format, switchDevice, idempotent 
   await app.press("id:close-btn");
   await app.waitFor("text:action:close:ok");
   await app.waitFor(
-    "text:snap:state=closed|dev=none|fmt=none|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=closed|dev=none|fmt=none|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
   );
   await app.waitFor(
     "text:states:idle->starting,starting->running,running->paused,paused->running,running->idle,idle->closed",
@@ -140,7 +167,7 @@ test("CameraSession enforces EBUSY across competing sessions and surfaces ENOENT
   await app.fake(FAKE, "unplugDevice", ["fake-back"]);
   await app.waitFor("text:errors:ENOENT:deviceNotFound");
   await app.waitFor(
-    "text:snap:state=idle|dev=none|fmt=none|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=idle|dev=none|fmt=none|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
   );
   expect(await app.fake(FAKE, "activeCaptures")).toEqual([]);
 
@@ -184,7 +211,7 @@ test("CameraSession honors pauseInBackground true vs false and unsubscribe stops
   await app.setLifecycle("background");
   await app.waitFor("text:interrupts:true:background");
   await app.waitFor(
-    "text:snap:state=interrupted|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=interrupted|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
   );
   expect(app.shows("text:keepalive:running")).toBe(true);
   expect(await app.fake(FAKE, "activeCaptures")).toEqual([
@@ -193,13 +220,22 @@ test("CameraSession honors pauseInBackground true vs false and unsubscribe stops
       format: { width: 1280, height: 720, minFps: 15, maxFps: 30 },
       fps: 30,
       paused: false,
+      zoom: 1,
+      torch: "off",
+      torchLevel: 0,
+      exposureBias: 0,
+      focusMode: "continuousAuto",
+      exposureMode: "continuousAuto",
+      focusPoint: null,
+      exposurePoint: null,
+      stabilization: "off",
     },
   ]);
 
   await app.setLifecycle("active");
   await app.waitFor("text:interrupts:true:background,false:background");
   await app.waitFor(
-    "text:snap:state=running|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=running|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
   );
   expect(await app.fake(FAKE, "activeCaptures")).toHaveLength(2);
 
@@ -234,4 +270,113 @@ test("CameraSession discards stale deferred start on stop and rejects on web", a
   await webApp.waitFor(
     "text:action:start:Error:ERR_FEATURE_UNAVAILABLE_ON_PLATFORM:unavailable",
   );
+});
+
+test("CameraSession runtime controls clamp, validate coords, fail with ERR_UNSUPPORTED, persist across pause/resume, and emit controls events", async () => {
+  const app = await open("./SessionHarness.tsx");
+  await app.waitFor("text:action:ready");
+  await app.fake(FAKE, "setAuthorization", ["granted"]);
+
+  await app.press("id:start-btn");
+  await app.waitFor("text:action:start:ok");
+
+  await app.press("id:zoom-high-btn");
+  await app.waitFor("text:action:zoom-high:8");
+  await app.press("id:zoom-low-btn");
+  await app.waitFor("text:action:zoom-low:1");
+  await app.press("id:zoom-high-btn");
+  await app.waitFor("text:action:zoom-high:8");
+
+  await app.press("id:ev-high-btn");
+  await app.waitFor("text:action:ev-high:2");
+
+  await app.press("id:torch-on-btn");
+  await app.waitFor("text:action:torch-on:ok");
+  await app.press("id:torch-level-btn");
+  await app.waitFor("text:action:torch-level:0.4");
+
+  await app.press("id:focus-at-btn");
+  await app.waitFor("text:action:focus-at:ok");
+  await app.press("id:focus-lock-btn");
+  await app.waitFor("text:action:focus-lock:ok");
+
+  await app.press("id:expose-at-btn");
+  await app.waitFor("text:action:expose-at:ok");
+  await app.press("id:expose-lock-btn");
+  await app.waitFor("text:action:expose-lock:ok");
+
+  await app.press("id:focus-bad-btn");
+  await app.waitFor("text:action:focus-bad:Error:EINVAL:invalidArgument");
+  await app.press("id:expose-bad-btn");
+  await app.waitFor("text:action:expose-bad:Error:EINVAL:invalidArgument");
+
+  await app.press("id:config-stab-btn");
+  await app.waitFor("text:action:config-stab-cinematic:ok");
+  await app.waitFor(
+    "text:snap:state=running|dev=fake-back|fmt=1920x1080@15-30|zoom=8|torch=on:0.4|ev=2|focus=locked@0.25,0.75|exp=locked@0.4,0.6|stab=cinematic",
+  );
+  await app.waitFor(
+    "text:controls:z=8/t=off:0/ev=0/f=continuousAuto/e=continuousAuto/s=off,z=1/t=off:0/ev=0/f=continuousAuto/e=continuousAuto/s=off,z=8/t=off:0/ev=0/f=continuousAuto/e=continuousAuto/s=off,z=8/t=off:0/ev=2/f=continuousAuto/e=continuousAuto/s=off,z=8/t=on:1/ev=2/f=continuousAuto/e=continuousAuto/s=off,z=8/t=on:0.4/ev=2/f=continuousAuto/e=continuousAuto/s=off,z=8/t=on:0.4/ev=2/f=continuousAuto/e=continuousAuto/s=off,z=8/t=on:0.4/ev=2/f=locked/e=continuousAuto/s=off,z=8/t=on:0.4/ev=2/f=locked/e=continuousAuto/s=off,z=8/t=on:0.4/ev=2/f=locked/e=locked/s=off,z=8/t=on:0.4/ev=2/f=locked/e=locked/s=cinematic",
+  );
+
+  await app.press("id:pause-btn");
+  await app.waitFor("text:action:pause:ok");
+  await app.waitFor(
+    "text:snap:state=paused|dev=fake-back|fmt=1920x1080@15-30|zoom=8|torch=on:0.4|ev=2|focus=locked@0.25,0.75|exp=locked@0.4,0.6|stab=cinematic",
+  );
+
+  await app.press("id:resume-btn");
+  await app.waitFor("text:action:resume:ok");
+  await app.waitFor(
+    "text:snap:state=running|dev=fake-back|fmt=1920x1080@15-30|zoom=8|torch=on:0.4|ev=2|focus=locked@0.25,0.75|exp=locked@0.4,0.6|stab=cinematic",
+  );
+
+  await app.press("id:torch-level-zero-btn");
+  await app.waitFor("text:action:torch-level-zero:0");
+  await app.press("id:focus-auto-btn");
+  await app.waitFor("text:action:focus-auto:ok");
+  await app.waitFor(
+    "text:snap:state=running|dev=fake-back|fmt=1920x1080@15-30|zoom=8|torch=off:0|ev=2|focus=continuousAuto@none|exp=locked@0.4,0.6|stab=cinematic",
+  );
+
+  await app.press("id:switch-front-btn");
+  await app.waitFor("text:action:switch-front:ok");
+  await app.waitFor(
+    "text:snap:state=running|dev=fake-front|fmt=1280x720@15-30|zoom=2|torch=off:0|ev=2|focus=continuousAuto@none|exp=locked@0.4,0.6|stab=off",
+  );
+
+  await app.press("id:torch-on-btn");
+  await app.waitFor("text:action:torch-on:Error:ERR_UNSUPPORTED:unsupported");
+  await app.press("id:torch-level-btn");
+  await app.waitFor("text:action:torch-level:Error:ERR_UNSUPPORTED:unsupported");
+  await app.press("id:focus-at-btn");
+  await app.waitFor("text:action:focus-at:Error:ERR_UNSUPPORTED:unsupported");
+
+  await app.fake(FAKE, "plugDevice", [
+    {
+      id: "fake-front",
+      label: "Bare Front",
+      facing: "front",
+      lens: "wide",
+      isDefault: false,
+      hasTorch: false,
+      supportsTorchLevel: false,
+      minZoom: 1,
+      maxZoom: 2,
+      opticalZoomSwitchFactors: [],
+      supportsFocusPoint: false,
+      supportsExposurePoint: false,
+      exposureBiasRange: null,
+      supportsStabilization: false,
+      formats: [{ width: 1280, height: 720, minFps: 15, maxFps: 30 }],
+    },
+  ]);
+
+  await app.waitFor(
+    "text:snap:state=running|dev=fake-front|fmt=1280x720@15-30|zoom=2|torch=off:0|ev=0|focus=continuousAuto@none|exp=locked@none|stab=off",
+  );
+  await app.press("id:expose-at-btn");
+  await app.waitFor("text:action:expose-at:Error:ERR_UNSUPPORTED:unsupported");
+  await app.press("id:ev-high-btn");
+  await app.waitFor("text:action:ev-high:Error:ERR_UNSUPPORTED:unsupported");
 });

@@ -14,16 +14,17 @@ use nsh_core::prelude::*;
 pub use crate::{
     camera::{Camera, CameraSubscription},
     error::{
-        CameraError, CameraErrorCodes, CameraErrorKind, EACCES, EBUSY, EIO, ENOENT,
+        CameraError, CameraErrorCodes, CameraErrorKind, EACCES, EBUSY, EINVAL, EIO, ENOENT,
         ERR_FEATURE_UNAVAILABLE_ON_PLATFORM, ERR_PERMISSION_UNDECLARED, ERR_UNSUPPORTED,
     },
     fake::{FAKE_NAME, FakeActiveCapture, FakeCamera, FakeCameraGuard},
     format::{CameraSessionConfig, Resolution, ResolvedCaptureConfig, select_camera_format},
     session::CameraSession,
     types::{
-        Authorization, CameraDevice, CameraErrorEvent, CameraFacing, CameraFormat,
-        CameraInterruptedEvent, CameraSessionEvent, CameraSessionState, CameraStateEvent,
-        ExposureBiasRange, ExposureMode, FocusMode, InterruptionReason, Lens, TorchMode,
+        Authorization, CameraControlsEvent, CameraDevice, CameraErrorEvent, CameraFacing,
+        CameraFormat, CameraInterruptedEvent, CameraSessionEvent, CameraSessionState,
+        CameraStateEvent, ExposureBiasRange, ExposureMode, FocusMode, InterruptionReason, Lens,
+        NormalizedPoint, StabilizationMode, TorchMode,
     },
 };
 

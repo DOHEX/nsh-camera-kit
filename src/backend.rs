@@ -6,7 +6,10 @@ use nsh_core::platform::{Idiom, Os};
 use nsh_core::prelude::{engine_context, idiom, platform_name, try_os, untracked};
 
 use crate::error::CameraError;
-use crate::types::{Authorization, CameraDevice, CameraFormat, InterruptionReason};
+use crate::types::{
+    Authorization, CameraDevice, CameraFormat, ExposureMode, FocusMode, InterruptionReason,
+    NormalizedPoint, StabilizationMode, TorchMode,
+};
 
 pub(crate) type BackendFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 pub(crate) type DevicesObserver = Arc<dyn Fn(Vec<CameraDevice>) + Send + Sync>;
@@ -16,6 +19,7 @@ pub(crate) struct CaptureStartRequest {
     pub(crate) device_id: String,
     pub(crate) format: CameraFormat,
     pub(crate) fps: f64,
+    pub(crate) stabilization: StabilizationMode,
 }
 
 #[derive(Debug, Clone)]
@@ -27,8 +31,21 @@ pub(crate) enum BackendSessionEvent {
 
 pub(crate) trait CaptureHandle: Send + Sync {
     fn set_paused(&self, paused: bool) -> BackendFuture<Result<(), CameraError>>;
-    fn reconfigure(&self, format: CameraFormat, fps: f64)
-    -> BackendFuture<Result<(), CameraError>>;
+    fn reconfigure(
+        &self,
+        format: CameraFormat,
+        fps: f64,
+        stabilization: StabilizationMode,
+    ) -> BackendFuture<Result<StabilizationMode, CameraError>>;
+    fn effective_stabilization(&self) -> StabilizationMode;
+    fn set_zoom(&self, zoom: f64) -> BackendFuture<Result<f64, CameraError>>;
+    fn set_torch(&self, mode: TorchMode) -> BackendFuture<Result<(), CameraError>>;
+    fn set_torch_level(&self, level: f64) -> BackendFuture<Result<f64, CameraError>>;
+    fn set_focus_mode(&self, mode: FocusMode) -> BackendFuture<Result<(), CameraError>>;
+    fn set_exposure_mode(&self, mode: ExposureMode) -> BackendFuture<Result<(), CameraError>>;
+    fn focus_at(&self, point: NormalizedPoint) -> BackendFuture<Result<(), CameraError>>;
+    fn expose_at(&self, point: NormalizedPoint) -> BackendFuture<Result<(), CameraError>>;
+    fn set_exposure_bias(&self, ev: f64) -> BackendFuture<Result<f64, CameraError>>;
     fn stop(&self) -> BackendFuture<Result<(), CameraError>>;
     fn stop_sync(&self);
 }

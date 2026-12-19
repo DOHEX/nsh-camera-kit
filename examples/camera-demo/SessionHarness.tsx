@@ -2,6 +2,7 @@ import { mount, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import {
   CameraSession,
+  type CameraControlsEvent,
   type CameraErrorEvent,
   type CameraInterruptedEvent,
   type CameraSessionConfig,
@@ -21,6 +22,10 @@ function describeError(error: unknown): string {
   return String(error);
 }
 
+function formatPoint(point: { x: number; y: number } | null): string {
+  return point ? `${point.x},${point.y}` : "none";
+}
+
 function formatSnapshot(session: CameraSession): string {
   const dev = session.device ? session.device.id : "none";
   const fmt = session.format
@@ -31,10 +36,11 @@ function formatSnapshot(session: CameraSession): string {
     `dev=${dev}`,
     `fmt=${fmt}`,
     `zoom=${session.zoom}`,
-    `torch=${session.torch}`,
+    `torch=${session.torch}:${session.torchLevel}`,
     `ev=${session.exposureBias}`,
-    `focus=${session.focusMode}`,
-    `exp=${session.exposureMode}`,
+    `focus=${session.focusMode}@${formatPoint(session.focusPoint)}`,
+    `exp=${session.exposureMode}@${formatPoint(session.exposurePoint)}`,
+    `stab=${session.stabilization}`,
   ].join("|");
 }
 
@@ -56,6 +62,7 @@ function SessionHarness() {
   const stateTrail = signal<string>("none");
   const errorTrail = signal<string>("none");
   const interruptedTrail = signal<string>("none");
+  const controlsTrail = signal<string>("none");
   const lastAction = signal<string>("ready");
 
   const append = (sig: typeof stateTrail, entry: string) => {
@@ -74,6 +81,13 @@ function SessionHarness() {
     append(interruptedTrail, `${ev.interrupted}:${ev.reason}`);
     snapshot.set(formatSnapshot(primary));
   });
+  primary.on("controls", (ev: CameraControlsEvent) => {
+    append(
+      controlsTrail,
+      `z=${ev.zoom}/t=${ev.torch}:${ev.torchLevel}/ev=${ev.exposureBias}/f=${ev.focusMode}/e=${ev.exposureMode}/s=${ev.stabilization}`,
+    );
+    snapshot.set(formatSnapshot(primary));
+  });
   desktopKeepAlive.on("state", (ev: CameraStateEvent) => {
     keepAliveState.set(ev.state);
   });
@@ -88,6 +102,26 @@ function SessionHarness() {
         snapshot.set(formatSnapshot(primary));
         lastAction.set(`${tag}:${describeError(error)}`);
       });
+  };
+
+  const runValueAction = (tag: string, fn: () => Promise<number>) => {
+    void fn()
+      .then((value) => {
+        snapshot.set(formatSnapshot(primary));
+        lastAction.set(`${tag}:${value}`);
+      })
+      .catch((error: unknown) => {
+        snapshot.set(formatSnapshot(primary));
+        lastAction.set(`${tag}:${describeError(error)}`);
+      });
+  };
+
+  const configureStabilizationCinematic = () => {
+    const config: CameraSessionConfig = {
+      deviceId: "fake-back",
+      stabilization: "cinematic",
+    };
+    runAction("config-stab-cinematic", () => primary.configure(config));
   };
 
   const configureExplicit = () => {
@@ -153,6 +187,9 @@ function SessionHarness() {
       </Text>
       <Text testID="interrupts" class="text-xs text-foreground">
         {`interrupts:${interruptedTrail()}`}
+      </Text>
+      <Text testID="controls" class="text-xs text-foreground">
+        {`controls:${controlsTrail()}`}
       </Text>
       <Text testID="action" class="text-xs text-foreground">
         {`action:${lastAction()}`}
@@ -237,6 +274,75 @@ function SessionHarness() {
         </Button>
         <Button testID="dispose-btn" onPress={testDisposeAndSymbolDispose}>
           <Text>Test Dispose</Text>
+        </Button>
+        <Button testID="zoom-high-btn" onPress={() => runValueAction("zoom-high", () => primary.setZoom(15))}>
+          <Text>Zoom High</Text>
+        </Button>
+        <Button testID="zoom-low-btn" onPress={() => runValueAction("zoom-low", () => primary.setZoom(0.2))}>
+          <Text>Zoom Low</Text>
+        </Button>
+        <Button testID="ev-high-btn" onPress={() => runValueAction("ev-high", () => primary.setExposureBias(5))}>
+          <Text>EV High</Text>
+        </Button>
+        <Button testID="torch-on-btn" onPress={() => runAction("torch-on", () => primary.setTorch("on"))}>
+          <Text>Torch On</Text>
+        </Button>
+        <Button
+          testID="torch-level-btn"
+          onPress={() => runValueAction("torch-level", () => primary.setTorchLevel(0.4))}
+        >
+          <Text>Torch Level</Text>
+        </Button>
+        <Button
+          testID="torch-level-zero-btn"
+          onPress={() => runValueAction("torch-level-zero", () => primary.setTorchLevel(-1))}
+        >
+          <Text>Torch Zero</Text>
+        </Button>
+        <Button
+          testID="focus-at-btn"
+          onPress={() => runAction("focus-at", () => primary.focusAt(0.25, 0.75))}
+        >
+          <Text>Focus At</Text>
+        </Button>
+        <Button
+          testID="focus-bad-btn"
+          onPress={() => runAction("focus-bad", () => primary.focusAt(1.5, 0.5))}
+        >
+          <Text>Focus Bad</Text>
+        </Button>
+        <Button
+          testID="focus-lock-btn"
+          onPress={() => runAction("focus-lock", () => primary.setFocusMode("locked"))}
+        >
+          <Text>Focus Lock</Text>
+        </Button>
+        <Button
+          testID="focus-auto-btn"
+          onPress={() => runAction("focus-auto", () => primary.setFocusMode("continuousAuto"))}
+        >
+          <Text>Focus Auto</Text>
+        </Button>
+        <Button
+          testID="expose-at-btn"
+          onPress={() => runAction("expose-at", () => primary.exposeAt(0.4, 0.6))}
+        >
+          <Text>Expose At</Text>
+        </Button>
+        <Button
+          testID="expose-bad-btn"
+          onPress={() => runAction("expose-bad", () => primary.exposeAt(-0.1, 0.5))}
+        >
+          <Text>Expose Bad</Text>
+        </Button>
+        <Button
+          testID="expose-lock-btn"
+          onPress={() => runAction("expose-lock", () => primary.setExposureMode("locked"))}
+        >
+          <Text>Expose Lock</Text>
+        </Button>
+        <Button testID="config-stab-btn" onPress={configureStabilizationCinematic}>
+          <Text>Stab Cinematic</Text>
         </Button>
       </View>
     </View>

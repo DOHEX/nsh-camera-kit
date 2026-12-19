@@ -3,7 +3,7 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use nsh_camera_kit::{
-    Authorization, Camera, CameraError, CameraErrorKind, EACCES, EBUSY, EIO, ENOENT,
+    Authorization, Camera, CameraError, CameraErrorKind, EACCES, EBUSY, EINVAL, EIO, ENOENT,
     ERR_FEATURE_UNAVAILABLE_ON_PLATFORM, ERR_PERMISSION_UNDECLARED, ERR_UNSUPPORTED,
 };
 use nsh_core::element::declarations;
@@ -105,6 +105,7 @@ fn available_resolves_false_on_unsupported_and_unconfigured_headless_targets() -
 fn error_code_constants_and_camera_error_map_to_spec_codes() {
     assert_eq!(EACCES, "EACCES");
     assert_eq!(EBUSY, "EBUSY");
+    assert_eq!(EINVAL, "EINVAL");
     assert_eq!(EIO, "EIO");
     assert_eq!(ENOENT, "ENOENT");
     assert_eq!(
@@ -133,6 +134,11 @@ fn error_code_constants_and_camera_error_map_to_spec_codes() {
             CameraErrorKind::Unsupported,
             "ERR_UNSUPPORTED",
             "unsupported",
+        ),
+        (
+            CameraErrorKind::InvalidArgument,
+            "EINVAL",
+            "invalidArgument",
         ),
         (CameraErrorKind::Io, "EIO", "io"),
     ];
@@ -233,6 +239,7 @@ fn tsx_declarations_match_registered_native_module_exports() {
         "export interface CameraErrorCodesModule {",
         "  readonly EACCES: string;",
         "  readonly EBUSY: string;",
+        "  readonly EINVAL: string;",
         "  readonly EIO: string;",
         "  readonly ENOENT: string;",
         "  readonly ERR_FEATURE_UNAVAILABLE_ON_PLATFORM: string;",
@@ -246,9 +253,21 @@ fn tsx_declarations_match_registered_native_module_exports() {
         "  get format(): CameraFormat | null;",
         "  get zoom(): number;",
         "  get torch(): TorchMode;",
+        "  get torchLevel(): number;",
         "  get exposureBias(): number;",
         "  get focusMode(): FocusMode;",
         "  get exposureMode(): ExposureMode;",
+        "  get focusPoint(): NormalizedPoint | null;",
+        "  get exposurePoint(): NormalizedPoint | null;",
+        "  get stabilization(): StabilizationMode;",
+        "  setZoom(zoom: number): Promise<number>;",
+        "  setTorch(mode: TorchMode): Promise<void>;",
+        "  setTorchLevel(level: number): Promise<number>;",
+        "  setFocusMode(mode: FocusMode): Promise<void>;",
+        "  setExposureMode(mode: ExposureMode): Promise<void>;",
+        "  focusAt(x: number, y: number): Promise<void>;",
+        "  exposeAt(x: number, y: number): Promise<void>;",
+        "  setExposureBias(ev: number): Promise<number>;",
         "  start(): Promise<void>;",
         "  stop(): Promise<void>;",
         "  pause(): Promise<void>;",
@@ -259,6 +278,7 @@ fn tsx_declarations_match_registered_native_module_exports() {
         "  on(event: \"state\", listener: (event: CameraStateEvent) => void): () => void;",
         "  on(event: \"error\", listener: (event: CameraErrorEvent) => void): () => void;",
         "  on(event: \"interrupted\", listener: (event: CameraInterruptedEvent) => void): () => void;",
+        "  on(event: \"controls\", listener: (event: CameraControlsEvent) => void): () => void;",
         "  dispose(): void;",
         "  [Symbol.dispose](): void;",
         "export interface CameraSessionConfig {",
@@ -269,12 +289,17 @@ fn tsx_declarations_match_registered_native_module_exports() {
         "  targetFps?: number | null;",
         "  format?: CameraFormat | null;",
         "  fps?: number | null;",
+        "  stabilization?: StabilizationMode | null;",
         "  pauseInBackground?: boolean;",
         "export interface Resolution {",
         "export type CameraSessionState = \"idle\" | \"starting\" | \"running\" | \"paused\" | \"interrupted\" | \"closed\";",
         "export type TorchMode = \"off\" | \"on\";",
         "export type FocusMode = \"continuousAuto\" | \"locked\";",
         "export type ExposureMode = \"continuousAuto\" | \"locked\";",
+        "export type StabilizationMode = \"off\" | \"auto\" | \"standard\" | \"cinematic\";",
+        "export interface NormalizedPoint {",
+        "  x: number;",
+        "  y: number;",
         "export type InterruptionReason = \"background\" | \"system\" | \"inUseByAnotherClient\" | \"unknown\";",
         "export interface CameraStateEvent {",
         "  state: CameraSessionState;",
@@ -286,6 +311,16 @@ fn tsx_declarations_match_registered_native_module_exports() {
         "export interface CameraInterruptedEvent {",
         "  interrupted: boolean;",
         "  reason: InterruptionReason;",
+        "export interface CameraControlsEvent {",
+        "  zoom: number;",
+        "  torch: TorchMode;",
+        "  torchLevel: number;",
+        "  exposureBias: number;",
+        "  focusMode: FocusMode;",
+        "  exposureMode: ExposureMode;",
+        "  focusPoint?: NormalizedPoint | null;",
+        "  exposurePoint?: NormalizedPoint | null;",
+        "  stabilization: StabilizationMode;",
     ] {
         assert!(
             declared.contains(wanted),

@@ -22,9 +22,9 @@ use crate::channel::{EventChannel, StopFlag};
 use crate::error::{CameraError, CameraErrorKind};
 use crate::format::{CameraSessionConfig, ResolvedCaptureConfig, select_camera_format};
 use crate::types::{
-    Authorization, CameraDevice, CameraErrorEvent, CameraFormat, CameraInterruptedEvent,
-    CameraSessionEvent, CameraSessionState, CameraStateEvent, ExposureMode, FocusMode,
-    InterruptionReason, TorchMode,
+    Authorization, CameraControlsEvent, CameraDevice, CameraErrorEvent, CameraFormat,
+    CameraInterruptedEvent, CameraSessionEvent, CameraSessionState, CameraStateEvent, ExposureMode,
+    FocusMode, InterruptionReason, NormalizedPoint, StabilizationMode, TorchMode,
 };
 
 pub(crate) type SessionObserver = Arc<dyn Fn(CameraSessionEvent) + Send + Sync>;
@@ -44,53 +44,48 @@ struct ActiveInterruption {
     from_background: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct ControlSnapshot {
-    zoom: f64,
-    torch: TorchMode,
-    exposure_bias: f64,
-    focus_mode: FocusMode,
-    exposure_mode: ExposureMode,
+#[derive(Debug, Clone, Copy)]
+enum ControlDomain {
+    Zoom,
+    Torch,
+    ExposureBias,
+    Focus,
+    Exposure,
 }
 
-impl Default for ControlSnapshot {
-    fn default() -> Self {
-        Self {
-            zoom: 1.0,
-            torch: TorchMode::Off,
-            exposure_bias: 0.0,
-            focus_mode: FocusMode::ContinuousAuto,
-            exposure_mode: ExposureMode::ContinuousAuto,
-        }
-    }
+#[derive(Debug, Default)]
+struct ControlSeqs {
+    next: u64,
+    zoom: u64,
+    torch: u64,
+    exposure_bias: u64,
+    focus: u64,
+    exposure: u64,
 }
 
-impl ControlSnapshot {
-    fn reset(&mut self) {
-        *self = Self::default();
+impl ControlSeqs {
+    fn issue(&mut self) -> u64 {
+        self.next = self.next.wrapping_add(1);
+        self.next
     }
 
-    fn clamp_for_device(&mut self, device: &CameraDevice) {
-        let min_zoom = device.min_zoom.min(device.max_zoom);
-        let max_zoom = device.min_zoom.max(device.max_zoom);
-        if min_zoom.is_finite() && max_zoom.is_finite() {
-            self.zoom = self.zoom.clamp(min_zoom, max_zoom);
+    fn slot_mut(&mut self, domain: ControlDomain) -> &mut u64 {
+        match domain {
+            ControlDomain::Zoom => &mut self.zoom,
+            ControlDomain::Torch => &mut self.torch,
+            ControlDomain::ExposureBias => &mut self.exposure_bias,
+            ControlDomain::Focus => &mut self.focus,
+            ControlDomain::Exposure => &mut self.exposure,
         }
-        if !device.has_torch {
-            self.torch = TorchMode::Off;
+    }
+
+    fn try_commit(&mut self, domain: ControlDomain, seq: u64) -> bool {
+        let slot = self.slot_mut(domain);
+        if seq < *slot {
+            return false;
         }
-        self.exposure_bias = match device.exposure_bias_range {
-            Some(range) => {
-                let low = range.min.min(range.max);
-                let high = range.min.max(range.max);
-                if low.is_finite() && high.is_finite() {
-                    self.exposure_bias.clamp(low, high)
-                } else {
-                    0.0
-                }
-            }
-            None => 0.0,
-        };
+        *slot = seq;
+        true
     }
 }
 
@@ -111,9 +106,11 @@ struct SessionData {
     config: CameraSessionConfig,
     state: CameraSessionState,
     generation: u64,
+    capture_epoch: u64,
+    control_seqs: ControlSeqs,
     active: Option<ResolvedCaptureConfig>,
     watched_device_id: Option<String>,
-    controls: ControlSnapshot,
+    controls: CameraControlsEvent,
     capture: Option<Arc<dyn CaptureHandle>>,
     lease: Option<DeviceLease>,
     device_subscription: Option<BackendSubscription>,
@@ -129,9 +126,11 @@ impl SessionData {
             config,
             state: CameraSessionState::Idle,
             generation: 0,
+            capture_epoch: 0,
+            control_seqs: ControlSeqs::default(),
             active: None,
             watched_device_id: None,
-            controls: ControlSnapshot::default(),
+            controls: CameraControlsEvent::default(),
             capture: None,
             lease: None,
             device_subscription: None,
@@ -149,16 +148,42 @@ impl SessionData {
             .collect()
     }
 
-    fn clear_active_hardware(&mut self) -> ReleasedHardware {
+    fn bump_capture_epoch(&mut self) {
+        self.capture_epoch = self.capture_epoch.wrapping_add(1);
+        self.control_seqs = ControlSeqs::default();
+    }
+
+    fn take_capture(&mut self) -> Option<Arc<dyn CaptureHandle>> {
+        self.bump_capture_epoch();
+        self.capture.take()
+    }
+
+    fn set_capture(&mut self, capture: Arc<dyn CaptureHandle>) {
+        self.bump_capture_epoch();
+        self.capture = Some(capture);
+    }
+
+    fn update_controls(
+        &mut self,
+        update: impl FnOnce(&mut CameraControlsEvent),
+    ) -> Option<CameraControlsEvent> {
+        let previous = self.controls;
+        update(&mut self.controls);
+        (self.controls != previous).then_some(self.controls)
+    }
+
+    fn clear_active_hardware(&mut self) -> (ReleasedHardware, Option<CameraControlsEvent>) {
         self.active = None;
         self.watched_device_id = None;
         self.interruption = None;
-        self.controls.reset();
-        ReleasedHardware {
-            capture: self.capture.take(),
+        let controls_reset =
+            self.update_controls(|controls| *controls = CameraControlsEvent::default());
+        let released = ReleasedHardware {
+            capture: self.take_capture(),
             lease: self.lease.take(),
             device_subscription: self.device_subscription.take(),
-        }
+        };
+        (released, controls_reset)
     }
 }
 
@@ -192,6 +217,7 @@ impl ReleasedHardware {
 
 struct CloseTransition {
     state_event: CameraStateEvent,
+    controls_reset: Option<CameraControlsEvent>,
     released: ReleasedHardware,
     watcher: Option<Arc<StopFlag>>,
     observers: Vec<SessionObserver>,
@@ -230,11 +256,12 @@ impl SessionInner {
         let previous = data.state;
         data.generation = data.generation.wrapping_add(1);
         data.state = CameraSessionState::Closed;
-        let released = data.clear_active_hardware();
+        let (released, controls_reset) = data.clear_active_hardware();
         let watcher = data.lifecycle_watcher.take().map(|(_, flag)| flag);
         let observers = data.snapshot_observers();
         Some(CloseTransition {
             state_event: CameraStateEvent::new(previous, CameraSessionState::Closed),
+            controls_reset,
             released,
             watcher,
             observers,
@@ -253,6 +280,7 @@ impl SessionInner {
             &transition.observers,
             CameraSessionEvent::State(transition.state_event),
         );
+        emit_controls_if_some(&transition.observers, transition.controls_reset);
     }
 }
 
@@ -264,7 +292,8 @@ impl Drop for SessionInner {
             data.state = CameraSessionState::Closed;
             data.observers.clear();
             let watcher = data.lifecycle_watcher.take().map(|(_, flag)| flag);
-            (data.clear_active_hardware(), watcher)
+            let (released, _) = data.clear_active_hardware();
+            (released, watcher)
         };
         if let Some(flag) = watcher {
             flag.notify();
@@ -279,6 +308,12 @@ fn emit_to(observers: &[SessionObserver], event: CameraSessionEvent) {
     }
 }
 
+fn emit_controls_if_some(observers: &[SessionObserver], event: Option<CameraControlsEvent>) {
+    if let Some(event) = event {
+        emit_to(observers, CameraSessionEvent::Controls(event));
+    }
+}
+
 fn closed_error() -> CameraError {
     CameraError::new(CameraErrorKind::Io, "camera session is closed")
 }
@@ -289,6 +324,81 @@ fn superseded_error() -> CameraError {
 
 fn is_backgrounded() -> bool {
     engine_id().is_some() && untracked(lifecycle) == Lifecycle::Background
+}
+
+fn validate_normalized_point(x: f64, y: f64) -> Result<NormalizedPoint, CameraError> {
+    if !x.is_finite() || !y.is_finite() || !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+        return Err(CameraError::new(
+            CameraErrorKind::InvalidArgument,
+            format!("normalized coordinates ({x}, {y}) must be finite and within [0.0, 1.0]"),
+        ));
+    }
+    Ok(NormalizedPoint::new(x, y))
+}
+
+fn requested_stabilization(
+    device: &CameraDevice,
+    config: &CameraSessionConfig,
+) -> StabilizationMode {
+    if device.supports_stabilization {
+        config.stabilization.unwrap_or(StabilizationMode::Off)
+    } else {
+        StabilizationMode::Off
+    }
+}
+
+async fn apply_controls_to_capture(
+    capture: &Arc<dyn CaptureHandle>,
+    device: &CameraDevice,
+    mut controls: CameraControlsEvent,
+) -> Result<CameraControlsEvent, CameraError> {
+    controls.clamp_for_device(device);
+    controls.stabilization = if device.supports_stabilization {
+        capture.effective_stabilization()
+    } else {
+        StabilizationMode::Off
+    };
+
+    let applied_zoom = capture.set_zoom(controls.zoom).await?;
+    controls.zoom =
+        CameraControlsEvent::clamp_ordered(applied_zoom, device.min_zoom, device.max_zoom);
+
+    if device.has_torch && controls.torch == TorchMode::On {
+        if device.supports_torch_level && (controls.torch_level - 1.0).abs() > f64::EPSILON {
+            let applied = capture.set_torch_level(controls.torch_level).await?;
+            controls.set_torch_level_state(applied);
+        } else {
+            capture.set_torch(TorchMode::On).await?;
+            controls.set_torch_state(TorchMode::On);
+        }
+    }
+
+    if let Some(range) = device.exposure_bias_range
+        && controls.exposure_bias != 0.0
+    {
+        let applied = capture.set_exposure_bias(controls.exposure_bias).await?;
+        controls.exposure_bias = CameraControlsEvent::clamp_ordered(applied, range.min, range.max);
+    }
+
+    if device.supports_focus_point
+        && let Some(point) = controls.focus_point
+    {
+        capture.focus_at(point).await?;
+    }
+    if controls.focus_mode == FocusMode::Locked {
+        capture.set_focus_mode(FocusMode::Locked).await?;
+    }
+
+    if device.supports_exposure_point
+        && let Some(point) = controls.exposure_point
+    {
+        capture.expose_at(point).await?;
+    }
+    if controls.exposure_mode == ExposureMode::Locked {
+        capture.set_exposure_mode(ExposureMode::Locked).await?;
+    }
+
+    Ok(controls)
 }
 
 /// Stateful owner of a configured or running camera capture pipeline.
@@ -393,6 +503,11 @@ impl CameraSession {
         self.inner.lock_data().controls.torch
     }
 
+    /// Returns the current normalized torch intensity level snapshot in `[0.0, 1.0]`.
+    pub fn torch_level(&self) -> f64 {
+        self.inner.lock_data().controls.torch_level
+    }
+
     /// Returns the current exposure bias snapshot in EV stops.
     pub fn exposure_bias(&self) -> f64 {
         self.inner.lock_data().controls.exposure_bias
@@ -408,6 +523,247 @@ impl CameraSession {
         self.inner.lock_data().controls.exposure_mode
     }
 
+    /// Returns the current normalized focus point-of-interest snapshot, if set.
+    pub fn focus_point(&self) -> Option<NormalizedPoint> {
+        self.inner.lock_data().controls.focus_point
+    }
+
+    /// Returns the current normalized exposure point-of-interest snapshot, if set.
+    pub fn exposure_point(&self) -> Option<NormalizedPoint> {
+        self.inner.lock_data().controls.exposure_point
+    }
+
+    /// Returns the effective [`StabilizationMode`] snapshot.
+    pub fn stabilization(&self) -> StabilizationMode {
+        self.inner.lock_data().controls.stabilization
+    }
+
+    /// Clamps `zoom` to the active [`CameraDevice`]'s `[min_zoom, max_zoom]` bounds, applies it
+    /// to capture hardware, and returns the applied zoom factor.
+    pub async fn set_zoom(&self, zoom: f64) -> Result<f64, CameraError> {
+        if !zoom.is_finite() {
+            return Err(CameraError::new(
+                CameraErrorKind::InvalidArgument,
+                "zoom factor must be a finite number",
+            ));
+        }
+        let (epoch, seq, capture, device) =
+            self.active_control_target(ControlDomain::Zoom, "set zoom")?;
+        let clamped = CameraControlsEvent::clamp_ordered(zoom, device.min_zoom, device.max_zoom);
+        let applied = capture.set_zoom(clamped).await?;
+        let applied = CameraControlsEvent::clamp_ordered(applied, device.min_zoom, device.max_zoom);
+        self.commit_control_update(epoch, ControlDomain::Zoom, seq, |controls| {
+            controls.zoom = applied;
+        })?;
+        Ok(applied)
+    }
+
+    /// Sets the active [`CameraDevice`]'s torch mode.
+    ///
+    /// Fails with [`crate::ERR_UNSUPPORTED`] when the active device reports `has_torch == false`.
+    pub async fn set_torch(&self, mode: TorchMode) -> Result<(), CameraError> {
+        let (epoch, seq, capture, device) =
+            self.active_control_target(ControlDomain::Torch, "set torch")?;
+        if !device.has_torch {
+            return Err(CameraError::new(
+                CameraErrorKind::Unsupported,
+                format!("camera device `{}` does not have a torch", device.id),
+            ));
+        }
+        capture.set_torch(mode).await?;
+        self.commit_control_update(epoch, ControlDomain::Torch, seq, |controls| {
+            controls.set_torch_state(mode);
+        })
+    }
+
+    /// Clamps `level` to `[0.0, 1.0]`, applies the variable torch intensity level, and returns the
+    /// applied level.
+    ///
+    /// A clamped level of `0.0` turns the torch [`TorchMode::Off`]; any positive level enables
+    /// [`TorchMode::On`]. Fails with [`crate::ERR_UNSUPPORTED`] when `has_torch` or
+    /// `supports_torch_level` is `false`.
+    pub async fn set_torch_level(&self, level: f64) -> Result<f64, CameraError> {
+        if !level.is_finite() {
+            return Err(CameraError::new(
+                CameraErrorKind::InvalidArgument,
+                "torch level must be a finite number",
+            ));
+        }
+        let (epoch, seq, capture, device) =
+            self.active_control_target(ControlDomain::Torch, "set torch level")?;
+        if !device.has_torch || !device.supports_torch_level {
+            return Err(CameraError::new(
+                CameraErrorKind::Unsupported,
+                format!(
+                    "camera device `{}` does not support variable torch level",
+                    device.id
+                ),
+            ));
+        }
+        let clamped = level.clamp(0.0, 1.0);
+        let applied = capture.set_torch_level(clamped).await?.clamp(0.0, 1.0);
+        self.commit_control_update(epoch, ControlDomain::Torch, seq, |controls| {
+            controls.set_torch_level_state(applied);
+        })?;
+        Ok(applied)
+    }
+
+    /// Sets the active [`CameraDevice`]'s focus mode (`continuousAuto` or `locked`).
+    pub async fn set_focus_mode(&self, mode: FocusMode) -> Result<(), CameraError> {
+        let (epoch, seq, capture, _) =
+            self.active_control_target(ControlDomain::Focus, "set focus mode")?;
+        capture.set_focus_mode(mode).await?;
+        self.commit_control_update(epoch, ControlDomain::Focus, seq, |controls| {
+            controls.set_focus_mode_state(mode);
+        })
+    }
+
+    /// Sets the active [`CameraDevice`]'s exposure mode (`continuousAuto` or `locked`).
+    pub async fn set_exposure_mode(&self, mode: ExposureMode) -> Result<(), CameraError> {
+        let (epoch, seq, capture, _) =
+            self.active_control_target(ControlDomain::Exposure, "set exposure mode")?;
+        capture.set_exposure_mode(mode).await?;
+        self.commit_control_update(epoch, ControlDomain::Exposure, seq, |controls| {
+            controls.set_exposure_mode_state(mode);
+        })
+    }
+
+    /// Sets a normalized point-of-interest for focus with `x` and `y` in `[0.0, 1.0]`.
+    ///
+    /// Fails with [`crate::EINVAL`] when coordinates are outside `[0.0, 1.0]` or non-finite, and
+    /// fails with [`crate::ERR_UNSUPPORTED`] when the active device reports
+    /// `supports_focus_point == false`. Never starts an automatic focus reset timer.
+    pub async fn focus_at(&self, x: f64, y: f64) -> Result<(), CameraError> {
+        let point = validate_normalized_point(x, y)?;
+        let (epoch, seq, capture, device) =
+            self.active_control_target(ControlDomain::Focus, "set focus point")?;
+        if !device.supports_focus_point {
+            return Err(CameraError::new(
+                CameraErrorKind::Unsupported,
+                format!(
+                    "camera device `{}` does not support point-of-interest focus",
+                    device.id
+                ),
+            ));
+        }
+        capture.focus_at(point).await?;
+        self.commit_control_update(epoch, ControlDomain::Focus, seq, |controls| {
+            controls.focus_point = Some(point);
+        })
+    }
+
+    /// Sets a normalized point-of-interest for exposure with `x` and `y` in `[0.0, 1.0]`.
+    ///
+    /// Fails with [`crate::EINVAL`] when coordinates are outside `[0.0, 1.0]` or non-finite, and
+    /// fails with [`crate::ERR_UNSUPPORTED`] when the active device reports
+    /// `supports_exposure_point == false`. Never starts an automatic exposure reset timer.
+    pub async fn expose_at(&self, x: f64, y: f64) -> Result<(), CameraError> {
+        let point = validate_normalized_point(x, y)?;
+        let (epoch, seq, capture, device) =
+            self.active_control_target(ControlDomain::Exposure, "set exposure point")?;
+        if !device.supports_exposure_point {
+            return Err(CameraError::new(
+                CameraErrorKind::Unsupported,
+                format!(
+                    "camera device `{}` does not support point-of-interest exposure",
+                    device.id
+                ),
+            ));
+        }
+        capture.expose_at(point).await?;
+        self.commit_control_update(epoch, ControlDomain::Exposure, seq, |controls| {
+            controls.exposure_point = Some(point);
+        })
+    }
+
+    /// Clamps `ev` to the active [`CameraDevice`]'s `exposure_bias_range`, applies it to capture
+    /// hardware, and returns the applied exposure bias in EV stops.
+    ///
+    /// Fails with [`crate::ERR_UNSUPPORTED`] when the active device exposes no `exposure_bias_range`.
+    pub async fn set_exposure_bias(&self, ev: f64) -> Result<f64, CameraError> {
+        if !ev.is_finite() {
+            return Err(CameraError::new(
+                CameraErrorKind::InvalidArgument,
+                "exposure bias must be a finite number",
+            ));
+        }
+        let (epoch, seq, capture, device) =
+            self.active_control_target(ControlDomain::ExposureBias, "set exposure bias")?;
+        let Some(range) = device.exposure_bias_range else {
+            return Err(CameraError::new(
+                CameraErrorKind::Unsupported,
+                format!(
+                    "camera device `{}` does not support exposure bias",
+                    device.id
+                ),
+            ));
+        };
+        let clamped = CameraControlsEvent::clamp_ordered(ev, range.min, range.max);
+        let applied = capture.set_exposure_bias(clamped).await?;
+        let applied = CameraControlsEvent::clamp_ordered(applied, range.min, range.max);
+        self.commit_control_update(epoch, ControlDomain::ExposureBias, seq, |controls| {
+            controls.exposure_bias = applied;
+        })?;
+        Ok(applied)
+    }
+
+    fn active_control_target(
+        &self,
+        _domain: ControlDomain,
+        action: &str,
+    ) -> Result<(u64, u64, Arc<dyn CaptureHandle>, CameraDevice), CameraError> {
+        let mut data = self.inner.lock_data();
+        match data.state {
+            CameraSessionState::Closed => Err(closed_error()),
+            CameraSessionState::Running | CameraSessionState::Paused => {
+                let (Some(capture), Some(device)) = (
+                    data.capture.clone(),
+                    data.active.as_ref().map(|active| active.device.clone()),
+                ) else {
+                    return Err(CameraError::new(
+                        CameraErrorKind::Io,
+                        "camera session has no active capture handle",
+                    ));
+                };
+                let epoch = data.capture_epoch;
+                let seq = data.control_seqs.issue();
+                Ok((epoch, seq, capture, device))
+            }
+            state => Err(CameraError::new(
+                CameraErrorKind::Io,
+                format!("cannot {action} while camera session is {state:?}"),
+            )),
+        }
+    }
+
+    fn commit_control_update(
+        &self,
+        expected_epoch: u64,
+        domain: ControlDomain,
+        seq: u64,
+        update: impl FnOnce(&mut CameraControlsEvent),
+    ) -> Result<(), CameraError> {
+        let notification = {
+            let mut data = self.inner.lock_data();
+            if data.state == CameraSessionState::Closed {
+                return Err(closed_error());
+            }
+            if data.capture_epoch != expected_epoch {
+                return Err(superseded_error());
+            }
+            if !data.control_seqs.try_commit(domain, seq) {
+                None
+            } else {
+                update(&mut data.controls);
+                Some((data.controls, data.snapshot_observers()))
+            }
+        };
+        if let Some((event, observers)) = notification {
+            emit_to(&observers, CameraSessionEvent::Controls(event));
+        }
+        Ok(())
+    }
+
     /// Starts hardware capture asynchronously without ever prompting for camera authorization.
     ///
     /// Resolves immediately if already running, resumes if paused, or transitions from
@@ -419,6 +775,7 @@ impl CameraSession {
             config: CameraSessionConfig,
             previous: CameraSessionState,
             released: ReleasedHardware,
+            controls_reset: Option<CameraControlsEvent>,
             observers: Vec<SessionObserver>,
         }
 
@@ -441,7 +798,7 @@ impl CameraSession {
                     data.generation = data.generation.wrapping_add(1);
                     let my_gen = data.generation;
                     data.state = CameraSessionState::Starting;
-                    let released = data.clear_active_hardware();
+                    let (released, controls_reset) = data.clear_active_hardware();
                     let config = data.config.clone();
                     let observers = data.snapshot_observers();
                     StartPlan::Proceed(Box::new(StartProceed {
@@ -449,6 +806,7 @@ impl CameraSession {
                         config,
                         previous,
                         released,
+                        controls_reset,
                         observers,
                     }))
                 }
@@ -467,6 +825,7 @@ impl CameraSession {
             config,
             previous,
             released,
+            controls_reset,
             observers,
         } = *proceed;
 
@@ -480,6 +839,7 @@ impl CameraSession {
                 )),
             );
         }
+        emit_controls_if_some(&observers, controls_reset);
 
         self.ensure_lifecycle_watcher();
         self.start_for_generation(my_gen, config, CameraSessionState::Running, None)
@@ -488,7 +848,7 @@ impl CameraSession {
 
     /// Stops capture and releases the bound [`CameraDevice`] asynchronously, returning to `Idle`.
     pub async fn stop(&self) -> Result<(), CameraError> {
-        let (transition, released, observers) = {
+        let (transition, released, controls_reset, observers) = {
             let mut data = self.inner.lock_data();
             match data.state {
                 CameraSessionState::Closed => return Err(closed_error()),
@@ -496,11 +856,12 @@ impl CameraSession {
                 previous => {
                     data.generation = data.generation.wrapping_add(1);
                     data.state = CameraSessionState::Idle;
-                    let released = data.clear_active_hardware();
+                    let (released, controls_reset) = data.clear_active_hardware();
                     let observers = data.snapshot_observers();
                     (
                         CameraStateEvent::new(previous, CameraSessionState::Idle),
                         released,
+                        controls_reset,
                         observers,
                     )
                 }
@@ -509,6 +870,7 @@ impl CameraSession {
 
         released.release_async().await;
         emit_to(&observers, CameraSessionEvent::State(transition));
+        emit_controls_if_some(&observers, controls_reset);
         Ok(())
     }
 
@@ -617,7 +979,7 @@ impl CameraSession {
                     data.config = config.clone();
                     data.generation = data.generation.wrapping_add(1);
                     let my_gen = data.generation;
-                    let released = data.clear_active_hardware();
+                    let (released, _) = data.clear_active_hardware();
                     ConfigurePlan::RestartStarting {
                         my_gen,
                         config,
@@ -716,21 +1078,39 @@ impl CameraSession {
                 data.generation = data.generation.wrapping_add(1);
                 data.generation
             };
-            if let Some(capture) = capture
-                && let Err(error) = capture.reconfigure(resolved.format, resolved.fps).await
-            {
-                self.emit_error_if_current(my_gen, &error);
-                return Err(error);
-            }
-            {
+            let requested_stab = requested_stabilization(&resolved.device, &config);
+            let effective_stab = if let Some(capture) = capture {
+                match capture
+                    .reconfigure(resolved.format, resolved.fps, requested_stab)
+                    .await
+                {
+                    Ok(stab) => stab,
+                    Err(error) => {
+                        self.emit_error_if_current(my_gen, &error);
+                        return Err(error);
+                    }
+                }
+            } else {
+                requested_stab
+            };
+            let (controls_event, observers) = {
                 let mut data = self.inner.lock_data();
                 if data.generation != my_gen || data.state == CameraSessionState::Closed {
                     return Err(superseded_error());
                 }
                 data.config = config;
-                data.controls.clamp_for_device(&resolved.device);
+                let controls_event = data.update_controls(|controls| {
+                    controls.clamp_for_device(&resolved.device);
+                    controls.stabilization = if resolved.device.supports_stabilization {
+                        effective_stab
+                    } else {
+                        StabilizationMode::Off
+                    };
+                });
                 data.active = Some(resolved);
-            }
+                (controls_event, data.snapshot_observers())
+            };
+            emit_controls_if_some(&observers, controls_event);
             if pause_now {
                 self.ensure_lifecycle_watcher();
                 self.handle_app_lifecycle(Lifecycle::Background).await;
@@ -776,7 +1156,7 @@ impl CameraSession {
                 data.config = next_config.clone();
                 data.generation = data.generation.wrapping_add(1);
                 let my_gen = data.generation;
-                let released = data.clear_active_hardware();
+                let (released, _) = data.clear_active_hardware();
                 (my_gen, released)
             };
             released.release_async().await;
@@ -844,6 +1224,7 @@ impl CameraSession {
             &transition.observers,
             CameraSessionEvent::State(transition.state_event),
         );
+        emit_controls_if_some(&transition.observers, transition.controls_reset);
     }
 
     /// Subscribes `listener` to all [`CameraSessionEvent`] notifications on this session.
@@ -940,6 +1321,18 @@ impl CameraSession {
         self.on_event(move |event| {
             if let CameraSessionEvent::Interrupted(interrupted_event) = event {
                 listener(interrupted_event);
+            }
+        })
+    }
+
+    /// Subscribes `listener` to [`CameraControlsEvent`] notifications.
+    pub fn on_controls(
+        &self,
+        listener: impl Fn(CameraControlsEvent) + 'static,
+    ) -> CameraSubscription {
+        self.on_event(move |event| {
+            if let CameraSessionEvent::Controls(controls_event) = event {
+                listener(controls_event);
             }
         })
     }
@@ -1056,7 +1449,7 @@ impl CameraSession {
                                     CameraSessionState::Interrupted,
                                 )),
                                 emit_interrupted: true,
-                                capture: data.capture.take(),
+                                capture: data.take_capture(),
                                 lease: data.lease.take(),
                                 observers: data.snapshot_observers(),
                             })
@@ -1074,7 +1467,7 @@ impl CameraSession {
                                     CameraSessionState::Interrupted,
                                 )),
                                 emit_interrupted: true,
-                                capture: data.capture.take(),
+                                capture: data.take_capture(),
                                 lease: data.lease.take(),
                                 observers: data.snapshot_observers(),
                             })
@@ -1092,7 +1485,7 @@ impl CameraSession {
                             Some(BackgroundSuspension {
                                 state_event: None,
                                 emit_interrupted: !was_background,
-                                capture: data.capture.take(),
+                                capture: data.take_capture(),
                                 lease: data.lease.take(),
                                 observers: data.snapshot_observers(),
                             })
@@ -1180,8 +1573,15 @@ impl CameraSession {
             Err(error) => return self.fail_start_if_current(my_gen, error),
         };
 
+        let requested_stab = requested_stabilization(&resolved.device, &config);
         if config.pause_in_background && is_backgrounded() {
-            return self.suspend_into_background(my_gen, &backend, resolved, target_state);
+            return self.suspend_into_background(
+                my_gen,
+                &backend,
+                resolved,
+                target_state,
+                requested_stab,
+            );
         }
 
         let lease = match DeviceLease::acquire(
@@ -1210,20 +1610,26 @@ impl CameraSession {
             old_sub.cancel();
         }
 
-        let capture = match self
-            .open_capture_for_generation(&backend, my_gen, &resolved, target_state)
+        let (capture, applied_controls) = match self
+            .open_capture_for_generation(&backend, my_gen, &resolved, target_state, requested_stab)
             .await
         {
-            Ok(capture) => capture,
+            Ok(opened) => opened,
             Err(error) => return Err(error),
         };
 
         if config.pause_in_background && is_backgrounded() {
             capture.stop_sync();
-            return self.suspend_into_background(my_gen, &backend, resolved, target_state);
+            return self.suspend_into_background(
+                my_gen,
+                &backend,
+                resolved,
+                target_state,
+                requested_stab,
+            );
         }
 
-        let (transition, observers) = {
+        let (transition, controls_event, observers) = {
             let mut data = self.inner.lock_data();
             if data.generation != my_gen || data.state == CameraSessionState::Closed {
                 drop(data);
@@ -1232,12 +1638,13 @@ impl CameraSession {
             }
             let previous = data.state;
             data.state = target_state;
-            data.controls.clamp_for_device(&resolved.device);
+            let controls_event = data.update_controls(|controls| *controls = applied_controls);
             data.active = Some(resolved);
-            data.capture = Some(capture);
+            data.set_capture(capture);
             data.interruption = None;
             (
                 CameraStateEvent::new(previous, target_state),
+                controls_event,
                 data.snapshot_observers(),
             )
         };
@@ -1249,6 +1656,7 @@ impl CameraSession {
                 CameraSessionEvent::Interrupted(CameraInterruptedEvent::new(false, reason)),
             );
         }
+        emit_controls_if_some(&observers, controls_event);
         Ok(())
     }
 
@@ -1258,9 +1666,10 @@ impl CameraSession {
         backend: &Arc<dyn CameraBackend>,
         resolved: ResolvedCaptureConfig,
         resume_state: CameraSessionState,
+        requested_stab: StabilizationMode,
     ) -> Result<(), CameraError> {
         let device_sub = self.subscribe_active_device(backend, resolved.device.id.clone());
-        let (transition, emit_interrupted, old_sub, dropped_lease, observers) = {
+        let (transition, emit_interrupted, controls_event, old_sub, dropped_lease, observers) = {
             let mut data = self.inner.lock_data();
             if data.generation != my_gen || data.state == CameraSessionState::Closed {
                 drop(data);
@@ -1271,7 +1680,10 @@ impl CameraSession {
             let already_bg_interrupted = previous == CameraSessionState::Interrupted
                 && data.interruption.is_some_and(|i| i.from_background);
             data.state = CameraSessionState::Interrupted;
-            data.controls.clamp_for_device(&resolved.device);
+            let controls_event = data.update_controls(|controls| {
+                controls.clamp_for_device(&resolved.device);
+                controls.stabilization = requested_stab;
+            });
             data.watched_device_id = Some(resolved.device.id.clone());
             data.active = Some(resolved);
             let old_sub = data.device_subscription.replace(device_sub);
@@ -1284,6 +1696,7 @@ impl CameraSession {
                 (previous != CameraSessionState::Interrupted)
                     .then(|| CameraStateEvent::new(previous, CameraSessionState::Interrupted)),
                 !already_bg_interrupted,
+                controls_event,
                 old_sub,
                 dropped_lease,
                 data.snapshot_observers(),
@@ -1305,6 +1718,7 @@ impl CameraSession {
                 )),
             );
         }
+        emit_controls_if_some(&observers, controls_event);
         Ok(())
     }
 
@@ -1314,7 +1728,8 @@ impl CameraSession {
         my_gen: u64,
         resolved: &ResolvedCaptureConfig,
         target_state: CameraSessionState,
-    ) -> Result<Arc<dyn CaptureHandle>, CameraError> {
+        stabilization: StabilizationMode,
+    ) -> Result<(Arc<dyn CaptureHandle>, CameraControlsEvent), CameraError> {
         let observer = self.make_backend_event_observer(my_gen);
         let capture = match backend
             .start_capture(
@@ -1322,6 +1737,7 @@ impl CameraSession {
                     device_id: resolved.device.id.clone(),
                     format: resolved.format,
                     fps: resolved.fps,
+                    stabilization,
                 },
                 observer,
             )
@@ -1334,6 +1750,32 @@ impl CameraSession {
                     .map(|()| unreachable!());
             }
         };
+
+        if !self.is_current_generation(my_gen) {
+            capture.stop_sync();
+            return Err(superseded_error());
+        }
+
+        let desired_controls = {
+            let data = self.inner.lock_data();
+            if data.generation != my_gen || data.state == CameraSessionState::Closed {
+                drop(data);
+                capture.stop_sync();
+                return Err(superseded_error());
+            }
+            data.controls
+        };
+
+        let applied_controls =
+            match apply_controls_to_capture(&capture, &resolved.device, desired_controls).await {
+                Ok(controls) => controls,
+                Err(error) => {
+                    capture.stop_sync();
+                    return self
+                        .fail_start_if_current(my_gen, error)
+                        .map(|()| unreachable!());
+                }
+            };
 
         if !self.is_current_generation(my_gen) {
             capture.stop_sync();
@@ -1353,7 +1795,7 @@ impl CameraSession {
             }
         }
 
-        Ok(capture)
+        Ok((capture, applied_controls))
     }
 
     async fn replace_active_device(
@@ -1389,7 +1831,7 @@ impl CameraSession {
             let my_gen = data.generation;
             data.watched_device_id = Some(resolved.device.id.clone());
             let old_released = ReleasedHardware {
-                capture: data.capture.take(),
+                capture: data.take_capture(),
                 lease: data.lease.replace(new_lease),
                 device_subscription: data.device_subscription.replace(device_sub),
             };
@@ -1398,11 +1840,12 @@ impl CameraSession {
 
         old_released.release_async().await;
 
-        let capture = self
-            .open_capture_for_generation(&backend, my_gen, &resolved, target_state)
+        let requested_stab = requested_stabilization(&resolved.device, &next_config);
+        let (capture, applied_controls) = self
+            .open_capture_for_generation(&backend, my_gen, &resolved, target_state, requested_stab)
             .await?;
 
-        {
+        let (controls_event, observers) = {
             let mut data = self.inner.lock_data();
             if data.generation != my_gen || data.state == CameraSessionState::Closed {
                 drop(data);
@@ -1410,10 +1853,13 @@ impl CameraSession {
                 return Err(superseded_error());
             }
             data.config = next_config;
-            data.controls.clamp_for_device(&resolved.device);
+            let controls_event = data.update_controls(|controls| *controls = applied_controls);
             data.active = Some(resolved);
-            data.capture = Some(capture);
-        }
+            data.set_capture(capture);
+            (controls_event, data.snapshot_observers())
+        };
+
+        emit_controls_if_some(&observers, controls_event);
 
         Ok(())
     }
@@ -1424,19 +1870,20 @@ impl CameraSession {
     }
 
     fn fail_start_if_current(&self, my_gen: u64, error: CameraError) -> Result<(), CameraError> {
-        let (transition, released, observers) = {
+        let (transition, released, controls_reset, observers) = {
             let mut data = self.inner.lock_data();
             if data.generation != my_gen || data.state == CameraSessionState::Closed {
                 return Err(superseded_error());
             }
             let previous = data.state;
             data.state = CameraSessionState::Idle;
-            let released = data.clear_active_hardware();
+            let (released, controls_reset) = data.clear_active_hardware();
             let observers = data.snapshot_observers();
             (
                 (previous != CameraSessionState::Idle)
                     .then(|| CameraStateEvent::new(previous, CameraSessionState::Idle)),
                 released,
+                controls_reset,
                 observers,
             )
         };
@@ -1444,6 +1891,7 @@ impl CameraSession {
         if let Some(state_event) = transition {
             emit_to(&observers, CameraSessionEvent::State(state_event));
         }
+        emit_controls_if_some(&observers, controls_reset);
         emit_to(
             &observers,
             CameraSessionEvent::Error(CameraErrorEvent::from_error(&error)),
@@ -1488,7 +1936,18 @@ fn handle_hotplug_update(weak: &Weak<SessionInner>, watched_id: &str, devices: &
     let Some(inner) = weak.upgrade() else {
         return;
     };
-    let disconnect = {
+    enum HotplugOutcome {
+        None,
+        ControlsUpdated(CameraControlsEvent, Vec<SessionObserver>),
+        Disconnected {
+            previous: CameraSessionState,
+            released: ReleasedHardware,
+            controls_reset: Option<CameraControlsEvent>,
+            observers: Vec<SessionObserver>,
+        },
+    }
+
+    let outcome = {
         let mut data = inner.lock_data();
         if !matches!(
             data.state,
@@ -1508,35 +1967,62 @@ fn handle_hotplug_update(weak: &Weak<SessionInner>, watched_id: &str, devices: &
             return;
         }
         if let Some(updated) = devices.iter().find(|device| device.id == watched_id) {
-            if let Some(active) = data.active.as_mut()
+            let controls_event = if let Some(active) = data.active.as_mut()
                 && active.device.id == watched_id
             {
                 active.device = updated.clone();
+                data.update_controls(|controls| controls.clamp_for_device(updated))
+            } else {
+                None
+            };
+            match controls_event {
+                Some(event) => HotplugOutcome::ControlsUpdated(event, data.snapshot_observers()),
+                None => HotplugOutcome::None,
             }
-            return;
+        } else {
+            let previous = data.state;
+            data.generation = data.generation.wrapping_add(1);
+            data.state = CameraSessionState::Idle;
+            let (released, controls_reset) = data.clear_active_hardware();
+            let observers = data.snapshot_observers();
+            HotplugOutcome::Disconnected {
+                previous,
+                released,
+                controls_reset,
+                observers,
+            }
         }
-        let previous = data.state;
-        data.generation = data.generation.wrapping_add(1);
-        data.state = CameraSessionState::Idle;
-        let released = data.clear_active_hardware();
-        let observers = data.snapshot_observers();
-        Some((previous, released, observers))
     };
 
-    if let Some((previous, released, observers)) = disconnect {
-        released.release_sync();
-        emit_to(
-            &observers,
-            CameraSessionEvent::State(CameraStateEvent::new(previous, CameraSessionState::Idle)),
-        );
-        let error = CameraError::new(
-            CameraErrorKind::DeviceNotFound,
-            format!("active camera device `{watched_id}` was unplugged"),
-        );
-        emit_to(
-            &observers,
-            CameraSessionEvent::Error(CameraErrorEvent::from_error(&error)),
-        );
+    match outcome {
+        HotplugOutcome::None => {}
+        HotplugOutcome::ControlsUpdated(event, observers) => {
+            emit_to(&observers, CameraSessionEvent::Controls(event));
+        }
+        HotplugOutcome::Disconnected {
+            previous,
+            released,
+            controls_reset,
+            observers,
+        } => {
+            released.release_sync();
+            emit_to(
+                &observers,
+                CameraSessionEvent::State(CameraStateEvent::new(
+                    previous,
+                    CameraSessionState::Idle,
+                )),
+            );
+            emit_controls_if_some(&observers, controls_reset);
+            let error = CameraError::new(
+                CameraErrorKind::DeviceNotFound,
+                format!("active camera device `{watched_id}` was unplugged"),
+            );
+            emit_to(
+                &observers,
+                CameraSessionEvent::Error(CameraErrorEvent::from_error(&error)),
+            );
+        }
     }
 }
 
@@ -1605,7 +2091,7 @@ fn handle_backend_event(weak: &Weak<SessionInner>, expected_gen: u64, event: Bac
                         from_background: true,
                     });
                     ResumeOutcome::DeferToBackground {
-                        capture: data.capture.take(),
+                        capture: data.take_capture(),
                         lease: data.lease.take(),
                         observers: data.snapshot_observers(),
                     }
@@ -1650,7 +2136,7 @@ fn handle_backend_event(weak: &Weak<SessionInner>, expected_gen: u64, event: Bac
             }
         }
         BackendSessionEvent::Error(error) => {
-            let (previous, released, observers) = {
+            let (previous, released, controls_reset, observers) = {
                 let mut data = inner.lock_data();
                 if data.generation != expected_gen || data.state == CameraSessionState::Closed {
                     return;
@@ -1658,9 +2144,9 @@ fn handle_backend_event(weak: &Weak<SessionInner>, expected_gen: u64, event: Bac
                 let previous = data.state;
                 data.generation = data.generation.wrapping_add(1);
                 data.state = CameraSessionState::Idle;
-                let released = data.clear_active_hardware();
+                let (released, controls_reset) = data.clear_active_hardware();
                 let observers = data.snapshot_observers();
-                (previous, released, observers)
+                (previous, released, controls_reset, observers)
             };
             released.release_sync();
             if previous != CameraSessionState::Idle {
@@ -1672,6 +2158,7 @@ fn handle_backend_event(weak: &Weak<SessionInner>, expected_gen: u64, event: Bac
                     )),
                 );
             }
+            emit_controls_if_some(&observers, controls_reset);
             emit_to(
                 &observers,
                 CameraSessionEvent::Error(CameraErrorEvent::from_error(&error)),
