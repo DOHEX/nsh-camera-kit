@@ -1,6 +1,6 @@
 use std::fmt;
 
-use nsh_core::prelude::{JsError, module};
+use nsh_core::prelude::{JsError, PropEnum, module};
 
 /// Error code reported when camera authorization is not determined or has been denied.
 pub const EACCES: &str = "EACCES";
@@ -24,7 +24,7 @@ pub const ERR_PERMISSION_UNDECLARED: &str = "ERR_PERMISSION_UNDECLARED";
 pub const ERR_UNSUPPORTED: &str = "ERR_UNSUPPORTED";
 
 /// Categorized reason a camera operation failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PropEnum)]
 #[non_exhaustive]
 pub enum CameraErrorKind {
     /// Camera authorization has not yet been requested (`EACCES`).

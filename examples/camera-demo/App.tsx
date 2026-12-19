@@ -3,8 +3,10 @@ import { Button } from "nsh/base";
 import {
   Camera,
   CameraErrorCodes,
+  CameraSession,
   type Authorization,
   type CameraDevice,
+  type CameraSessionState,
 } from "nsh-camera-kit";
 import { Window } from "nsh/desktop";
 
@@ -39,6 +41,12 @@ function App() {
   const auth = signal<Authorization | "checking">("checking");
   const lastRequestedAuth = signal<Authorization | "none">("none");
   const subscribed = signal<boolean>(true);
+  const session = new CameraSession();
+  const sessionState = signal<CameraSessionState>(session.state);
+
+  session.on("state", (event) => {
+    sessionState.set(event.state);
+  });
 
   let stopHotplug: (() => void) | null = Camera.onDevicesChange((updated) => {
     devices.set(updated);
@@ -101,6 +109,9 @@ function App() {
       </Text>
       <Text testID="error-codes" class="text-xs text-muted-foreground">
         {errorCodes}
+      </Text>
+      <Text testID="session-state" class="text-xs text-muted-foreground">
+        {`session:${sessionState()}`}
       </Text>
       <View class="flex-row gap-2">
         <Button

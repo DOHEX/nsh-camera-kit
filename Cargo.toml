@@ -23,6 +23,7 @@ nsh-core = "0.10"
 nsh-core = { version = "0.10", features = ["declarations"] }
 nsh-engine = { version = "0.10", default-features = false }
 nsh-testing = { version = "0.10", default-features = false }
+proptest = "1.12"
 
 [package.metadata.docs.rs]
 all-features = true

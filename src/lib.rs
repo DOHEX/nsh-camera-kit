@@ -4,6 +4,8 @@ mod backend;
 mod camera;
 mod error;
 mod fake;
+mod format;
+mod session;
 mod types;
 
 use nsh_core::prelude::*;
@@ -14,8 +16,14 @@ pub use crate::{
         CameraError, CameraErrorCodes, CameraErrorKind, EACCES, EBUSY, EIO, ENOENT,
         ERR_FEATURE_UNAVAILABLE_ON_PLATFORM, ERR_PERMISSION_UNDECLARED, ERR_UNSUPPORTED,
     },
-    fake::{FAKE_NAME, FakeCamera, FakeCameraGuard},
-    types::{Authorization, CameraDevice, CameraFacing, CameraFormat, ExposureBiasRange, Lens},
+    fake::{FAKE_NAME, FakeActiveCapture, FakeCamera, FakeCameraGuard},
+    format::{CameraSessionConfig, Resolution, ResolvedCaptureConfig, select_camera_format},
+    session::CameraSession,
+    types::{
+        Authorization, CameraDevice, CameraErrorEvent, CameraFacing, CameraFormat,
+        CameraInterruptedEvent, CameraSessionEvent, CameraSessionState, CameraStateEvent,
+        ExposureBiasRange, ExposureMode, FocusMode, InterruptionReason, Lens, TorchMode,
+    },
 };
 
 #[native_module("nsh-camera-kit")]
@@ -23,5 +31,6 @@ fn native(registry: &mut Registry) {
     registry
         .module::<camera::CameraJs>()
         .module::<CameraErrorCodes>()
+        .class::<session::js::CameraSession>()
         .fake(FAKE_NAME, fake::registered_fake());
 }

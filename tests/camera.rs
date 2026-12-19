@@ -189,7 +189,10 @@ fn tsx_declarations_match_registered_native_module_exports() {
         .iter()
         .map(|export| export.name.as_str())
         .collect();
-    assert_eq!(export_names, ["Camera", "CameraErrorCodes"]);
+    assert_eq!(
+        export_names,
+        ["Camera", "CameraErrorCodes", "CameraSession"]
+    );
 
     let declared = declarations(&registry, &[]);
     for wanted in [
@@ -236,6 +239,54 @@ fn tsx_declarations_match_registered_native_module_exports() {
         "  readonly ERR_PERMISSION_UNDECLARED: string;",
         "  readonly ERR_UNSUPPORTED: string;",
         "export declare const CameraErrorCodes: CameraErrorCodesModule;",
+        "export declare class CameraSession {",
+        "  constructor(config?: CameraSessionConfig | null);",
+        "  get state(): CameraSessionState;",
+        "  get device(): CameraDevice | null;",
+        "  get format(): CameraFormat | null;",
+        "  get fps(): number | null;",
+        "  get zoom(): number;",
+        "  get torch(): TorchMode;",
+        "  get exposureBias(): number;",
+        "  get focusMode(): FocusMode;",
+        "  get exposureMode(): ExposureMode;",
+        "  start(): Promise<void>;",
+        "  stop(): Promise<void>;",
+        "  pause(): Promise<void>;",
+        "  resume(): Promise<void>;",
+        "  configure(config: CameraSessionConfig): Promise<void>;",
+        "  switchDevice(deviceId: string): Promise<void>;",
+        "  close(): Promise<void>;",
+        "  on(event: \"state\", listener: (event: CameraStateEvent) => void): () => void;",
+        "  on(event: \"error\", listener: (event: CameraErrorEvent) => void): () => void;",
+        "  on(event: \"interrupted\", listener: (event: CameraInterruptedEvent) => void): () => void;",
+        "  dispose(): void;",
+        "  [Symbol.dispose](): void;",
+        "export interface CameraSessionConfig {",
+        "  deviceId?: string | null;",
+        "  facing?: CameraFacing | null;",
+        "  lens?: Lens | null;",
+        "  targetResolution?: Resolution | null;",
+        "  targetFps?: number | null;",
+        "  format?: CameraFormat | null;",
+        "  fps?: number | null;",
+        "  pauseInBackground?: boolean;",
+        "export interface Resolution {",
+        "export type CameraSessionState = \"idle\" | \"starting\" | \"running\" | \"paused\" | \"interrupted\" | \"closed\";",
+        "export type TorchMode = \"off\" | \"on\";",
+        "export type FocusMode = \"continuousAuto\" | \"locked\";",
+        "export type ExposureMode = \"continuousAuto\" | \"locked\";",
+        "export type InterruptionReason = \"background\" | \"system\" | \"inUseByAnotherClient\" | \"unknown\";",
+        "export interface CameraStateEvent {",
+        "  state: CameraSessionState;",
+        "  previous: CameraSessionState;",
+        "export interface CameraErrorEvent {",
+        "  code: string;",
+        "  kind: CameraErrorKind;",
+        "  message: string;",
+        "export interface CameraInterruptedEvent {",
+        "  interrupted: boolean;",
+        "  reason: InterruptionReason;",
     ] {
         assert!(
             declared.contains(wanted),

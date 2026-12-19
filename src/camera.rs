@@ -163,7 +163,7 @@ impl Drop for TaskCancelGuard {
     }
 }
 
-/// Active subscription to [`Camera`] device-change notifications.
+/// Active subscription to [`Camera`] or `CameraSession` notifications.
 ///
 /// Dropping this handle or calling [`CameraSubscription::unsubscribe`] stops delivery immediately.
 #[must_use = "dropping a CameraSubscription immediately unsubscribes"]
@@ -173,14 +173,14 @@ pub struct CameraSubscription {
 }
 
 impl CameraSubscription {
-    fn new(cancel: impl FnOnce() + 'static) -> Self {
+    pub(crate) fn new(cancel: impl FnOnce() + 'static) -> Self {
         Self {
             cancel: Some(Box::new(cancel)),
             _not_send: PhantomData,
         }
     }
 
-    fn inert() -> Self {
+    pub(crate) fn inert() -> Self {
         Self {
             cancel: None,
             _not_send: PhantomData,

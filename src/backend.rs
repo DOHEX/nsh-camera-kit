@@ -5,10 +5,33 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use nsh_core::platform::{Idiom, Os};
 use nsh_core::prelude::{engine_context, idiom, platform_name, try_os, untracked};
 
-use crate::types::{Authorization, CameraDevice};
+use crate::error::CameraError;
+use crate::types::{Authorization, CameraDevice, CameraFormat, InterruptionReason};
 
 pub(crate) type BackendFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 pub(crate) type DevicesObserver = Arc<dyn Fn(Vec<CameraDevice>) + Send + Sync>;
+pub(crate) type SessionEventObserver = Arc<dyn Fn(BackendSessionEvent) + Send + Sync>;
+
+pub(crate) struct CaptureStartRequest {
+    pub(crate) device_id: String,
+    pub(crate) format: CameraFormat,
+    pub(crate) fps: f64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum BackendSessionEvent {
+    Interrupted { reason: InterruptionReason },
+    InterruptionEnded { reason: InterruptionReason },
+    Error(CameraError),
+}
+
+pub(crate) trait CaptureHandle: Send + Sync {
+    fn set_paused(&self, paused: bool) -> BackendFuture<Result<(), CameraError>>;
+    fn reconfigure(&self, format: CameraFormat, fps: f64)
+    -> BackendFuture<Result<(), CameraError>>;
+    fn stop(&self) -> BackendFuture<Result<(), CameraError>>;
+    fn stop_sync(&self);
+}
 
 pub(crate) struct BackendSubscription {
     cancel: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -46,11 +69,17 @@ impl Drop for BackendSubscription {
 }
 
 pub(crate) trait CameraBackend: Send + Sync {
+    fn backend_id(&self) -> usize;
     fn available(&self) -> BackendFuture<bool>;
     fn devices(&self) -> BackendFuture<Vec<CameraDevice>>;
     fn subscribe_devices(&self, observer: DevicesObserver) -> BackendSubscription;
     fn authorization(&self) -> BackendFuture<Authorization>;
     fn request_authorization(&self) -> BackendFuture<Authorization>;
+    fn start_capture(
+        &self,
+        request: CaptureStartRequest,
+        observer: SessionEventObserver,
+    ) -> BackendFuture<Result<Arc<dyn CaptureHandle>, CameraError>>;
 }
 
 pub(crate) struct ScopedBackend {
@@ -66,6 +95,10 @@ impl ScopedBackend {
 struct UnavailableBackend;
 
 impl CameraBackend for UnavailableBackend {
+    fn backend_id(&self) -> usize {
+        0
+    }
+
     fn available(&self) -> BackendFuture<bool> {
         Box::pin(ready(false))
     }
@@ -84,6 +117,16 @@ impl CameraBackend for UnavailableBackend {
 
     fn request_authorization(&self) -> BackendFuture<Authorization> {
         Box::pin(ready(Authorization::Unavailable))
+    }
+
+    fn start_capture(
+        &self,
+        _request: CaptureStartRequest,
+        _observer: SessionEventObserver,
+    ) -> BackendFuture<Result<Arc<dyn CaptureHandle>, CameraError>> {
+        Box::pin(ready(Err(CameraError::unavailable(
+            "live camera capture is unavailable on this platform",
+        ))))
     }
 }
 

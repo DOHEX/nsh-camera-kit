@@ -1,5 +1,7 @@
 use nsh_core::prelude::{JsObject, PropEnum};
 
+use crate::error::{CameraError, CameraErrorKind};
+
 /// Physical mounting direction of a [`CameraDevice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
 #[non_exhaustive]
@@ -218,4 +220,143 @@ impl CameraDevice {
         self.formats = formats;
         self
     }
+}
+
+/// Lifecycle state of a `CameraSession`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+#[non_exhaustive]
+pub enum CameraSessionState {
+    /// Session is configured but not capturing.
+    #[default]
+    Idle,
+    /// Session is asynchronously opening capture hardware.
+    Starting,
+    /// Session is actively capturing from its bound [`CameraDevice`].
+    Running,
+    /// Capture hardware stays warm while preview holds its picture and frame lending stops.
+    Paused,
+    /// Capture hardware is temporarily suspended by backgrounding or the operating system.
+    Interrupted,
+    /// Session has been permanently closed and released its hardware resources.
+    Closed,
+}
+
+/// Operating mode of a [`CameraDevice`]'s torch (flashlight).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+#[non_exhaustive]
+pub enum TorchMode {
+    /// Torch is turned off.
+    #[default]
+    Off,
+    /// Torch is turned on continuously.
+    On,
+}
+
+/// Focus mode applied to the active [`CameraDevice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+#[non_exhaustive]
+pub enum FocusMode {
+    /// Camera continuously adjusts focus automatically.
+    #[default]
+    ContinuousAuto,
+    /// Focus is locked at its current lens position.
+    Locked,
+}
+
+/// Exposure mode applied to the active [`CameraDevice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+#[non_exhaustive]
+pub enum ExposureMode {
+    /// Camera continuously adjusts exposure automatically.
+    #[default]
+    ContinuousAuto,
+    /// Exposure is locked at its current settings.
+    Locked,
+}
+
+/// Cause of a `CameraSession` entering or leaving [`CameraSessionState::Interrupted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+#[non_exhaustive]
+pub enum InterruptionReason {
+    /// The application moved to the background with `pauseInBackground` enabled.
+    Background,
+    /// The operating system temporarily interrupted the capture session.
+    System,
+    /// Another application or system client took exclusive ownership of the camera hardware.
+    InUseByAnotherClient,
+    /// The interruption cause was not specified by the platform.
+    #[default]
+    Unknown,
+}
+
+/// Notification payload emitted when a `CameraSession` changes [`CameraSessionState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
+#[non_exhaustive]
+pub struct CameraStateEvent {
+    /// Lifecycle state after the transition.
+    pub state: CameraSessionState,
+    /// Lifecycle state immediately before the transition.
+    pub previous: CameraSessionState,
+}
+
+impl CameraStateEvent {
+    /// Creates a [`CameraStateEvent`] describing a transition from `previous` to `state`.
+    pub const fn new(previous: CameraSessionState, state: CameraSessionState) -> Self {
+        Self { state, previous }
+    }
+}
+
+/// Notification payload emitted when a `CameraSession` encounters an error.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[non_exhaustive]
+pub struct CameraErrorEvent {
+    /// Stable error code constant such as `EACCES`, `EBUSY`, or `ENOENT`.
+    pub code: String,
+    /// Categorized failure reason.
+    pub kind: CameraErrorKind,
+    /// Human-readable description of the failure.
+    pub message: String,
+}
+
+impl CameraErrorEvent {
+    /// Builds a [`CameraErrorEvent`] from a [`CameraError`].
+    pub fn from_error(error: &CameraError) -> Self {
+        Self {
+            code: error.code().to_owned(),
+            kind: error.kind(),
+            message: error.message().to_owned(),
+        }
+    }
+}
+
+/// Notification payload emitted when a `CameraSession` interruption starts or ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
+#[non_exhaustive]
+pub struct CameraInterruptedEvent {
+    /// `true` when capture has been interrupted; `false` when the interruption has ended.
+    pub interrupted: bool,
+    /// Cause of the interruption.
+    pub reason: InterruptionReason,
+}
+
+impl CameraInterruptedEvent {
+    /// Creates a [`CameraInterruptedEvent`] with the given state and reason.
+    pub const fn new(interrupted: bool, reason: InterruptionReason) -> Self {
+        Self {
+            interrupted,
+            reason,
+        }
+    }
+}
+
+/// Unified event emitted to Rust subscribers registered on a `CameraSession`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CameraSessionEvent {
+    /// Lifecycle state transitioned.
+    State(CameraStateEvent),
+    /// Operation or active capture failed.
+    Error(CameraErrorEvent),
+    /// Interruption began or ended.
+    Interrupted(CameraInterruptedEvent),
 }
