@@ -274,6 +274,38 @@ pub enum ExposureMode {
     Locked,
 }
 
+/// Hardware video stabilization preference or effective mode for a `CameraSession`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
+#[non_exhaustive]
+pub enum StabilizationMode {
+    /// Video stabilization is disabled.
+    #[default]
+    Off,
+    /// Platform chooses an appropriate supported stabilization mode automatically.
+    Auto,
+    /// Standard low-latency video stabilization.
+    Standard,
+    /// Stronger cinematic stabilization when supported by the active device.
+    Cinematic,
+}
+
+/// Normalized sensor point-of-interest coordinate with `x` and `y` in `[0.0, 1.0]`.
+#[derive(Debug, Clone, Copy, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct NormalizedPoint {
+    /// Horizontal normalized coordinate in `[0.0, 1.0]`.
+    pub x: f64,
+    /// Vertical normalized coordinate in `[0.0, 1.0]`.
+    pub y: f64,
+}
+
+impl NormalizedPoint {
+    /// Creates a [`NormalizedPoint`] from normalized `x` and `y` coordinates.
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+
 /// Cause of a `CameraSession` entering or leaving [`CameraSessionState::Interrupted`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PropEnum)]
 #[non_exhaustive]
@@ -349,8 +381,32 @@ impl CameraInterruptedEvent {
     }
 }
 
+/// Notification payload emitted when a `CameraSession`'s runtime hardware controls change.
+#[derive(Debug, Clone, Copy, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct CameraControlsEvent {
+    /// Applied hardware zoom factor.
+    pub zoom: f64,
+    /// Active [`TorchMode`].
+    pub torch: TorchMode,
+    /// Applied normalized torch intensity level in `[0.0, 1.0]`.
+    pub torch_level: f64,
+    /// Applied exposure compensation in EV stops.
+    pub exposure_bias: f64,
+    /// Active [`FocusMode`].
+    pub focus_mode: FocusMode,
+    /// Active [`ExposureMode`].
+    pub exposure_mode: ExposureMode,
+    /// Active normalized focus point-of-interest, if one has been set.
+    pub focus_point: Option<NormalizedPoint>,
+    /// Active normalized exposure point-of-interest, if one has been set.
+    pub exposure_point: Option<NormalizedPoint>,
+    /// Effective [`StabilizationMode`] currently applied to capture.
+    pub stabilization: StabilizationMode,
+}
+
 /// Unified event emitted to Rust subscribers registered on a `CameraSession`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum CameraSessionEvent {
     /// Lifecycle state transitioned.
@@ -359,4 +415,6 @@ pub enum CameraSessionEvent {
     Error(CameraErrorEvent),
     /// Interruption began or ended.
     Interrupted(CameraInterruptedEvent),
+    /// Runtime hardware controls or effective stabilization changed.
+    Controls(CameraControlsEvent),
 }

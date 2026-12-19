@@ -13,8 +13,9 @@ use super::{CameraSession as RustCameraSession, SessionInner};
 use crate::channel::EventChannel;
 use crate::format::CameraSessionConfig;
 use crate::types::{
-    CameraDevice, CameraErrorEvent, CameraFormat, CameraInterruptedEvent, CameraSessionEvent,
-    CameraSessionState, CameraStateEvent, ExposureMode, FocusMode, TorchMode,
+    CameraControlsEvent, CameraDevice, CameraErrorEvent, CameraFormat, CameraInterruptedEvent,
+    CameraSessionEvent, CameraSessionState, CameraStateEvent, ExposureMode, FocusMode,
+    NormalizedPoint, StabilizationMode, TorchMode,
 };
 
 type CancelFn = Rc<dyn Fn()>;
@@ -89,21 +90,24 @@ macro_rules! string_literal_tag {
 string_literal_tag!(StateEventTag, "state");
 string_literal_tag!(ErrorEventTag, "error");
 string_literal_tag!(InterruptedEventTag, "interrupted");
+string_literal_tag!(ControlsEventTag, "controls");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
 pub enum SessionEventKind {
     State,
     Error,
     Interrupted,
+    Controls,
 }
 
 impl JsValue for CameraSessionEvent {
     fn ts_type(types: &mut TsTypes) -> String {
         format!(
-            "{} | {} | {}",
+            "{} | {} | {} | {}",
             <CameraStateEvent as JsValue>::ts_type(types),
             <CameraErrorEvent as JsValue>::ts_type(types),
             <CameraInterruptedEvent as JsValue>::ts_type(types),
+            <CameraControlsEvent as JsValue>::ts_type(types),
         )
     }
 
@@ -116,6 +120,7 @@ impl JsValue for CameraSessionEvent {
             Self::State(event) => event.to_js(host),
             Self::Error(event) => event.to_js(host),
             Self::Interrupted(event) => event.to_js(host),
+            Self::Controls(event) => event.to_js(host),
         }
     }
 }
@@ -228,6 +233,12 @@ impl CameraSession {
         self.session.torch()
     }
 
+    /// Current normalized torch intensity level snapshot in `[0.0, 1.0]`.
+    #[getter]
+    pub fn torch_level(&self) -> f64 {
+        self.session.torch_level()
+    }
+
     /// Current exposure bias snapshot in EV stops.
     #[getter]
     pub fn exposure_bias(&self) -> f64 {
@@ -244,6 +255,75 @@ impl CameraSession {
     #[getter]
     pub fn exposure_mode(&self) -> ExposureMode {
         self.session.exposure_mode()
+    }
+
+    /// Current normalized focus point-of-interest snapshot, or `null` when unset.
+    #[getter]
+    pub fn focus_point(&self) -> Option<NormalizedPoint> {
+        self.session.focus_point()
+    }
+
+    /// Current normalized exposure point-of-interest snapshot, or `null` when unset.
+    #[getter]
+    pub fn exposure_point(&self) -> Option<NormalizedPoint> {
+        self.session.exposure_point()
+    }
+
+    /// Effective hardware video stabilization mode snapshot.
+    #[getter]
+    pub fn stabilization(&self) -> StabilizationMode {
+        self.session.stabilization()
+    }
+
+    /// Clamps `zoom` to the active device's `[minZoom, maxZoom]` bounds and resolves with the applied zoom factor.
+    pub async fn set_zoom(this: Instance<Self>, zoom: f64) -> Result<f64, JsError> {
+        let session = Self::clone_handle(&this)?;
+        session.set_zoom(zoom).await.map_err(JsError::from)
+    }
+
+    /// Sets the active device's torch mode, failing with `ERR_UNSUPPORTED` when `hasTorch` is false.
+    pub async fn set_torch(this: Instance<Self>, mode: TorchMode) -> Result<(), JsError> {
+        let session = Self::clone_handle(&this)?;
+        session.set_torch(mode).await.map_err(JsError::from)
+    }
+
+    /// Clamps `level` to `[0.0, 1.0]` and resolves with the applied torch level, failing with `ERR_UNSUPPORTED` when unsupported.
+    pub async fn set_torch_level(this: Instance<Self>, level: f64) -> Result<f64, JsError> {
+        let session = Self::clone_handle(&this)?;
+        session.set_torch_level(level).await.map_err(JsError::from)
+    }
+
+    /// Sets the active device's focus mode (`continuousAuto` or `locked`).
+    pub async fn set_focus_mode(this: Instance<Self>, mode: FocusMode) -> Result<(), JsError> {
+        let session = Self::clone_handle(&this)?;
+        session.set_focus_mode(mode).await.map_err(JsError::from)
+    }
+
+    /// Sets the active device's exposure mode (`continuousAuto` or `locked`).
+    pub async fn set_exposure_mode(
+        this: Instance<Self>,
+        mode: ExposureMode,
+    ) -> Result<(), JsError> {
+        let session = Self::clone_handle(&this)?;
+        session.set_exposure_mode(mode).await.map_err(JsError::from)
+    }
+
+    /// Sets a normalized focus point-of-interest with `x` and `y` in `[0.0, 1.0]`.
+    pub async fn focus_at(this: Instance<Self>, x: f64, y: f64) -> Result<(), JsError> {
+        let session = Self::clone_handle(&this)?;
+        session.focus_at(x, y).await.map_err(JsError::from)
+    }
+
+    /// Sets a normalized exposure point-of-interest with `x` and `y` in `[0.0, 1.0]`.
+    pub async fn expose_at(this: Instance<Self>, x: f64, y: f64) -> Result<(), JsError> {
+        let session = Self::clone_handle(&this)?;
+        session.expose_at(x, y).await.map_err(JsError::from)
+    }
+
+    /// Clamps `ev` to the active device's `exposureBiasRange` and resolves with the applied EV.
+    pub async fn set_exposure_bias(this: Instance<Self>, ev: f64) -> Result<f64, JsError> {
+        let session = Self::clone_handle(&this)?;
+        session.set_exposure_bias(ev).await.map_err(JsError::from)
     }
 
     /// Starts capture asynchronously without implicitly prompting for camera authorization.
@@ -297,10 +377,11 @@ impl CameraSession {
         session.close().await;
     }
 
-    /// Subscribes `listener` to `state`, `error`, or `interrupted` session events and returns an unsubscribe function.
+    /// Subscribes `listener` to `state`, `error`, `interrupted`, or `controls` session events and returns an unsubscribe function.
     #[overload(fn(event: StateEventTag, #[args(event)] listener: Callback<CameraStateEvent>) -> Stop)]
     #[overload(fn(event: ErrorEventTag, #[args(event)] listener: Callback<CameraErrorEvent>) -> Stop)]
     #[overload(fn(event: InterruptedEventTag, #[args(event)] listener: Callback<CameraInterruptedEvent>) -> Stop)]
+    #[overload(fn(event: ControlsEventTag, #[args(event)] listener: Callback<CameraControlsEvent>) -> Stop)]
     pub fn on(
         &self,
         event: SessionEventKind,
@@ -320,6 +401,7 @@ impl CameraSession {
                         SessionEventKind::Interrupted,
                         CameraSessionEvent::Interrupted(_)
                     )
+                    | (SessionEventKind::Controls, CameraSessionEvent::Controls(_))
             );
             if matches {
                 observer_channel.push(ev);

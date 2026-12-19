@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use nsh_core::prelude::JsObject;
 
 use crate::error::{CameraError, CameraErrorKind};
-use crate::types::{CameraDevice, CameraFacing, CameraFormat, Lens};
+use crate::types::{CameraDevice, CameraFacing, CameraFormat, Lens, StabilizationMode};
 
 /// Target frame dimensions in pixels for constraint-based [`CameraFormat`] matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, JsObject)]
@@ -43,6 +43,8 @@ pub struct CameraSessionConfig {
     pub format: Option<CameraFormat>,
     /// Explicit frame rate in frames per second paired with an explicit [`CameraFormat`].
     pub fps: Option<f64>,
+    /// Preferred hardware video [`StabilizationMode`] (`off`, `auto`, `standard`, or `cinematic`).
+    pub stabilization: Option<StabilizationMode>,
     /// Whether app backgrounding automatically suspends capture hardware and emits an
     /// interruption, resuming on foreground return.
     #[prop(default = true)]
@@ -66,6 +68,7 @@ impl CameraSessionConfig {
             target_fps: None,
             format: None,
             fps: None,
+            stabilization: None,
             pause_in_background: true,
         }
     }
@@ -109,6 +112,12 @@ impl CameraSessionConfig {
     /// Sets an explicit frame rate in frames per second paired with [`Self::with_format`].
     pub fn with_fps(mut self, fps: f64) -> Self {
         self.fps = Some(fps);
+        self
+    }
+
+    /// Sets the preferred hardware video [`StabilizationMode`].
+    pub fn with_stabilization(mut self, stabilization: StabilizationMode) -> Self {
+        self.stabilization = Some(stabilization);
         self
     }
 

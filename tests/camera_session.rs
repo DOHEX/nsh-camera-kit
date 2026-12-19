@@ -5,11 +5,12 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use nsh_camera_kit::{
-    Authorization, CameraDevice, CameraError, CameraErrorEvent, CameraErrorKind, CameraFacing,
-    CameraFormat, CameraInterruptedEvent, CameraSession, CameraSessionConfig, CameraSessionState,
-    CameraStateEvent, EACCES, EBUSY, ENOENT, ERR_FEATURE_UNAVAILABLE_ON_PLATFORM,
-    ERR_PERMISSION_UNDECLARED, ExposureMode, FakeCamera, FocusMode, InterruptionReason, Lens,
-    Resolution, TorchMode,
+    Authorization, CameraControlsEvent, CameraDevice, CameraError, CameraErrorEvent,
+    CameraErrorKind, CameraFacing, CameraFormat, CameraInterruptedEvent, CameraSession,
+    CameraSessionConfig, CameraSessionState, CameraStateEvent, EACCES, EBUSY, EINVAL, EIO, ENOENT,
+    ERR_FEATURE_UNAVAILABLE_ON_PLATFORM, ERR_PERMISSION_UNDECLARED, ERR_UNSUPPORTED,
+    ExposureBiasRange, ExposureMode, FakeCamera, FocusMode, InterruptionReason, Lens,
+    NormalizedPoint, Resolution, StabilizationMode, TorchMode,
 };
 use nsh_core::platform::{Idiom, Lifecycle, Os};
 use nsh_core::prelude::*;
@@ -854,6 +855,587 @@ fn configure_enabling_pause_in_background_while_backgrounded_suspends_capture() 
     })?;
     app.wait_for("text:toggle:Running")?;
     assert_eq!(fake.active_captures().len(), 1);
+
+    Ok(())
+}
+
+#[test]
+fn set_zoom_clamps_to_device_bounds_updates_snapshot_and_emits_controls_event() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    fake.set_devices(vec![
+        CameraDevice::new(
+            "zoom-cam",
+            "Zoom Camera",
+            CameraFacing::Back,
+            Lens::MultiCam,
+        )
+        .with_default(true)
+        .with_zoom_range(0.5, 6.0)
+        .with_formats(vec![CameraFormat::new(1920, 1080, 15.0, 30.0)]),
+    ]);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("zoom-cam"));
+    let controls: Rc<RefCell<Vec<CameraControlsEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let controls_sink = controls.clone();
+    let _sub = session.on_controls(move |ev| controls_sink.borrow_mut().push(ev));
+
+    let idle_err = block_on_ready(session.set_zoom(2.0)).unwrap_err();
+    assert_eq!(idle_err.kind(), CameraErrorKind::Io);
+    assert_eq!(idle_err.code(), EIO);
+
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(session.zoom(), 1.0);
+
+    let applied_high = block_on_ready(session.set_zoom(12.5)).unwrap();
+    assert_eq!(applied_high, 6.0);
+    assert_eq!(session.zoom(), 6.0);
+    assert_eq!(fake.active_captures()[0].zoom, 6.0);
+
+    let applied_low = block_on_ready(session.set_zoom(0.1)).unwrap();
+    assert_eq!(applied_low, 0.5);
+    assert_eq!(session.zoom(), 0.5);
+    assert_eq!(fake.active_captures()[0].zoom, 0.5);
+
+    let applied_mid = block_on_ready(session.set_zoom(2.5)).unwrap();
+    assert_eq!(applied_mid, 2.5);
+    assert_eq!(session.zoom(), 2.5);
+
+    let nan_err = block_on_ready(session.set_zoom(f64::NAN)).unwrap_err();
+    assert_eq!(nan_err.kind(), CameraErrorKind::InvalidArgument);
+    assert_eq!(nan_err.code(), EINVAL);
+    assert_eq!(session.zoom(), 2.5);
+
+    let inf_err = block_on_ready(session.set_zoom(f64::INFINITY)).unwrap_err();
+    assert_eq!(inf_err.kind(), CameraErrorKind::InvalidArgument);
+    assert_eq!(inf_err.code(), EINVAL);
+
+    let seen = controls.borrow();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].zoom, 6.0);
+    assert_eq!(seen[1].zoom, 0.5);
+    assert_eq!(seen[2].zoom, 2.5);
+    assert_eq!(seen[2].torch, TorchMode::Off);
+    assert_eq!(seen[2].torch_level, 0.0);
+    assert_eq!(seen[2].exposure_bias, 0.0);
+    assert_eq!(seen[2].focus_mode, FocusMode::ContinuousAuto);
+    assert_eq!(seen[2].exposure_mode, ExposureMode::ContinuousAuto);
+    assert_eq!(seen[2].focus_point, None);
+    assert_eq!(seen[2].exposure_point, None);
+    assert_eq!(seen[2].stabilization, StabilizationMode::Off);
+}
+
+#[test]
+fn set_exposure_bias_and_torch_clamp_or_fail_with_err_unsupported() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    fake.set_devices(vec![
+        CameraDevice::new("full-cam", "Full Cam", CameraFacing::Back, Lens::Wide)
+            .with_default(true)
+            .with_torch(true)
+            .with_torch_level(true)
+            .with_exposure_bias_range(Some(ExposureBiasRange::new(-2.0, 2.0)))
+            .with_formats(vec![CameraFormat::new(1280, 720, 15.0, 30.0)]),
+        CameraDevice::new(
+            "binary-torch",
+            "Binary Torch",
+            CameraFacing::Back,
+            Lens::Wide,
+        )
+        .with_torch(true)
+        .with_torch_level(false)
+        .with_exposure_bias_range(None)
+        .with_formats(vec![CameraFormat::new(1280, 720, 15.0, 30.0)]),
+        CameraDevice::new("bare-cam", "Bare Cam", CameraFacing::Front, Lens::Wide)
+            .with_torch(false)
+            .with_torch_level(false)
+            .with_exposure_bias_range(None)
+            .with_formats(vec![CameraFormat::new(1280, 720, 15.0, 30.0)]),
+    ]);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("full-cam"));
+    let controls: Rc<RefCell<Vec<CameraControlsEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let controls_sink = controls.clone();
+    let _sub = session.on_controls(move |ev| controls_sink.borrow_mut().push(ev));
+
+    block_on_ready(session.start()).unwrap();
+
+    assert_eq!(block_on_ready(session.set_exposure_bias(4.5)).unwrap(), 2.0);
+    assert_eq!(session.exposure_bias(), 2.0);
+    assert_eq!(fake.active_captures()[0].exposure_bias, 2.0);
+
+    assert_eq!(
+        block_on_ready(session.set_exposure_bias(-9.0)).unwrap(),
+        -2.0
+    );
+    assert_eq!(session.exposure_bias(), -2.0);
+
+    let nan_ev = block_on_ready(session.set_exposure_bias(f64::NAN)).unwrap_err();
+    assert_eq!(nan_ev.kind(), CameraErrorKind::InvalidArgument);
+    assert_eq!(nan_ev.code(), EINVAL);
+
+    block_on_ready(session.set_torch(TorchMode::On)).unwrap();
+    assert_eq!(session.torch(), TorchMode::On);
+    assert_eq!(session.torch_level(), 1.0);
+    assert_eq!(fake.active_captures()[0].torch, TorchMode::On);
+    assert_eq!(fake.active_captures()[0].torch_level, 1.0);
+
+    assert_eq!(block_on_ready(session.set_torch_level(1.8)).unwrap(), 1.0);
+    assert_eq!(block_on_ready(session.set_torch_level(0.4)).unwrap(), 0.4);
+    assert_eq!(session.torch(), TorchMode::On);
+    assert_eq!(session.torch_level(), 0.4);
+    assert_eq!(fake.active_captures()[0].torch_level, 0.4);
+
+    assert_eq!(block_on_ready(session.set_torch_level(-0.2)).unwrap(), 0.0);
+    assert_eq!(session.torch(), TorchMode::Off);
+    assert_eq!(session.torch_level(), 0.0);
+    assert_eq!(fake.active_captures()[0].torch, TorchMode::Off);
+
+    let nan_torch = block_on_ready(session.set_torch_level(f64::NAN)).unwrap_err();
+    assert_eq!(nan_torch.kind(), CameraErrorKind::InvalidArgument);
+    assert_eq!(nan_torch.code(), EINVAL);
+
+    block_on_ready(session.set_torch(TorchMode::Off)).unwrap();
+    assert_eq!(session.torch(), TorchMode::Off);
+    assert_eq!(session.torch_level(), 0.0);
+
+    block_on_ready(session.switch_device("binary-torch")).unwrap();
+    block_on_ready(session.set_torch(TorchMode::On)).unwrap();
+    assert_eq!(session.torch(), TorchMode::On);
+    assert_eq!(session.torch_level(), 1.0);
+
+    let no_level = block_on_ready(session.set_torch_level(0.5)).unwrap_err();
+    assert_eq!(no_level.kind(), CameraErrorKind::Unsupported);
+    assert_eq!(no_level.code(), ERR_UNSUPPORTED);
+
+    let no_ev = block_on_ready(session.set_exposure_bias(0.5)).unwrap_err();
+    assert_eq!(no_ev.kind(), CameraErrorKind::Unsupported);
+    assert_eq!(no_ev.code(), ERR_UNSUPPORTED);
+
+    block_on_ready(session.switch_device("bare-cam")).unwrap();
+    assert_eq!(session.torch(), TorchMode::Off);
+    assert_eq!(session.torch_level(), 0.0);
+
+    let no_torch_on = block_on_ready(session.set_torch(TorchMode::On)).unwrap_err();
+    assert_eq!(no_torch_on.kind(), CameraErrorKind::Unsupported);
+    assert_eq!(no_torch_on.code(), ERR_UNSUPPORTED);
+
+    let no_torch_off = block_on_ready(session.set_torch(TorchMode::Off)).unwrap_err();
+    assert_eq!(no_torch_off.kind(), CameraErrorKind::Unsupported);
+    assert_eq!(no_torch_off.code(), ERR_UNSUPPORTED);
+
+    let no_torch_level = block_on_ready(session.set_torch_level(0.25)).unwrap_err();
+    assert_eq!(no_torch_level.kind(), CameraErrorKind::Unsupported);
+    assert_eq!(no_torch_level.code(), ERR_UNSUPPORTED);
+
+    assert!(controls.borrow().len() >= 8);
+}
+
+#[test]
+fn focus_and_exposure_modes_and_points_validate_coords_and_capabilities() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    fake.set_devices(vec![
+        CameraDevice::new("poi-cam", "POI Cam", CameraFacing::Back, Lens::Wide)
+            .with_default(true)
+            .with_focus_point(true)
+            .with_exposure_point(true)
+            .with_formats(vec![CameraFormat::new(1280, 720, 15.0, 30.0)]),
+        CameraDevice::new("no-poi-cam", "No POI Cam", CameraFacing::Front, Lens::Wide)
+            .with_focus_point(false)
+            .with_exposure_point(false)
+            .with_formats(vec![CameraFormat::new(1280, 720, 15.0, 30.0)]),
+    ]);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("poi-cam"));
+    let controls: Rc<RefCell<Vec<CameraControlsEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let controls_sink = controls.clone();
+    let _sub = session.on_controls(move |ev| controls_sink.borrow_mut().push(ev));
+
+    block_on_ready(session.start()).unwrap();
+
+    block_on_ready(session.focus_at(0.0, 1.0)).unwrap();
+    assert_eq!(session.focus_point(), Some(NormalizedPoint::new(0.0, 1.0)));
+    assert_eq!(
+        fake.active_captures()[0].focus_point,
+        Some(NormalizedPoint::new(0.0, 1.0))
+    );
+
+    block_on_ready(session.set_focus_mode(FocusMode::Locked)).unwrap();
+    assert_eq!(session.focus_mode(), FocusMode::Locked);
+    assert_eq!(session.focus_point(), Some(NormalizedPoint::new(0.0, 1.0)));
+    assert_eq!(fake.active_captures()[0].focus_mode, FocusMode::Locked);
+
+    block_on_ready(session.expose_at(0.25, 0.75)).unwrap();
+    assert_eq!(
+        session.exposure_point(),
+        Some(NormalizedPoint::new(0.25, 0.75))
+    );
+    assert_eq!(
+        fake.active_captures()[0].exposure_point,
+        Some(NormalizedPoint::new(0.25, 0.75))
+    );
+
+    block_on_ready(session.set_exposure_mode(ExposureMode::Locked)).unwrap();
+    assert_eq!(session.exposure_mode(), ExposureMode::Locked);
+    assert_eq!(
+        session.exposure_point(),
+        Some(NormalizedPoint::new(0.25, 0.75))
+    );
+    assert_eq!(
+        fake.active_captures()[0].exposure_mode,
+        ExposureMode::Locked
+    );
+
+    for (x, y) in [
+        (-0.01, 0.5),
+        (1.01, 0.5),
+        (0.5, -0.01),
+        (0.5, 1.01),
+        (f64::NAN, 0.5),
+        (0.5, f64::INFINITY),
+    ] {
+        let focus_err = block_on_ready(session.focus_at(x, y)).unwrap_err();
+        assert_eq!(focus_err.kind(), CameraErrorKind::InvalidArgument);
+        assert_eq!(focus_err.code(), EINVAL);
+
+        let expose_err = block_on_ready(session.expose_at(x, y)).unwrap_err();
+        assert_eq!(expose_err.kind(), CameraErrorKind::InvalidArgument);
+        assert_eq!(expose_err.code(), EINVAL);
+    }
+
+    block_on_ready(session.set_focus_mode(FocusMode::ContinuousAuto)).unwrap();
+    assert_eq!(session.focus_mode(), FocusMode::ContinuousAuto);
+    assert_eq!(session.focus_point(), None);
+    assert_eq!(fake.active_captures()[0].focus_point, None);
+
+    block_on_ready(session.set_exposure_mode(ExposureMode::ContinuousAuto)).unwrap();
+    assert_eq!(session.exposure_mode(), ExposureMode::ContinuousAuto);
+    assert_eq!(session.exposure_point(), None);
+    assert_eq!(fake.active_captures()[0].exposure_point, None);
+
+    block_on_ready(session.switch_device("no-poi-cam")).unwrap();
+    let focus_unsup = block_on_ready(session.focus_at(0.5, 0.5)).unwrap_err();
+    assert_eq!(focus_unsup.kind(), CameraErrorKind::Unsupported);
+    assert_eq!(focus_unsup.code(), ERR_UNSUPPORTED);
+
+    let expose_unsup = block_on_ready(session.expose_at(0.5, 0.5)).unwrap_err();
+    assert_eq!(expose_unsup.kind(), CameraErrorKind::Unsupported);
+    assert_eq!(expose_unsup.code(), ERR_UNSUPPORTED);
+
+    assert_eq!(controls.borrow().len(), 6);
+}
+
+#[test]
+fn stabilization_config_and_control_persistence_across_pause_resume_and_switch() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(
+        CameraSessionConfig::new()
+            .with_device_id("fake-back")
+            .with_stabilization(StabilizationMode::Cinematic),
+    );
+    let controls: Rc<RefCell<Vec<CameraControlsEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let controls_sink = controls.clone();
+    let _sub = session.on_controls(move |ev| controls_sink.borrow_mut().push(ev));
+
+    assert_eq!(session.stabilization(), StabilizationMode::Off);
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(session.stabilization(), StabilizationMode::Cinematic);
+    assert_eq!(
+        fake.active_captures()[0].stabilization,
+        StabilizationMode::Cinematic
+    );
+    assert_eq!(controls.borrow().len(), 1);
+    assert_eq!(
+        controls.borrow()[0].stabilization,
+        StabilizationMode::Cinematic
+    );
+
+    assert_eq!(block_on_ready(session.set_zoom(5.0)).unwrap(), 5.0);
+    assert_eq!(block_on_ready(session.set_torch_level(0.6)).unwrap(), 0.6);
+    assert_eq!(
+        block_on_ready(session.set_exposure_bias(1.25)).unwrap(),
+        1.25
+    );
+    block_on_ready(session.focus_at(0.3, 0.7)).unwrap();
+    block_on_ready(session.set_focus_mode(FocusMode::Locked)).unwrap();
+    block_on_ready(session.expose_at(0.4, 0.6)).unwrap();
+    block_on_ready(session.set_exposure_mode(ExposureMode::Locked)).unwrap();
+
+    block_on_ready(session.pause()).unwrap();
+    assert_eq!(session.zoom(), 5.0);
+    assert_eq!(session.torch(), TorchMode::On);
+    assert_eq!(session.torch_level(), 0.6);
+    assert_eq!(session.exposure_bias(), 1.25);
+    assert_eq!(session.focus_mode(), FocusMode::Locked);
+    assert_eq!(session.focus_point(), Some(NormalizedPoint::new(0.3, 0.7)));
+    assert_eq!(session.exposure_mode(), ExposureMode::Locked);
+    assert_eq!(
+        session.exposure_point(),
+        Some(NormalizedPoint::new(0.4, 0.6))
+    );
+    assert_eq!(session.stabilization(), StabilizationMode::Cinematic);
+
+    assert_eq!(block_on_ready(session.set_zoom(4.0)).unwrap(), 4.0);
+    block_on_ready(session.resume()).unwrap();
+    assert_eq!(session.zoom(), 4.0);
+    assert_eq!(session.torch(), TorchMode::On);
+    assert_eq!(session.torch_level(), 0.6);
+    assert_eq!(session.exposure_bias(), 1.25);
+    assert_eq!(session.focus_mode(), FocusMode::Locked);
+    assert_eq!(session.focus_point(), Some(NormalizedPoint::new(0.3, 0.7)));
+    assert_eq!(session.exposure_mode(), ExposureMode::Locked);
+    assert_eq!(
+        session.exposure_point(),
+        Some(NormalizedPoint::new(0.4, 0.6))
+    );
+    assert_eq!(session.stabilization(), StabilizationMode::Cinematic);
+
+    block_on_ready(
+        session.configure(
+            CameraSessionConfig::new()
+                .with_device_id("fake-back")
+                .with_stabilization(StabilizationMode::Standard),
+        ),
+    )
+    .unwrap();
+    assert_eq!(session.stabilization(), StabilizationMode::Standard);
+    assert_eq!(
+        fake.active_captures()[0].stabilization,
+        StabilizationMode::Standard
+    );
+    assert_eq!(
+        controls.borrow().last().map(|ev| ev.stabilization),
+        Some(StabilizationMode::Standard)
+    );
+
+    block_on_ready(session.switch_device("fake-front")).unwrap();
+    assert_eq!(session.zoom(), 2.0);
+    assert_eq!(session.torch(), TorchMode::Off);
+    assert_eq!(session.torch_level(), 0.0);
+    assert_eq!(session.exposure_bias(), 1.25);
+    assert_eq!(session.focus_mode(), FocusMode::Locked);
+    assert_eq!(session.focus_point(), None);
+    assert_eq!(session.exposure_mode(), ExposureMode::Locked);
+    assert_eq!(
+        session.exposure_point(),
+        Some(NormalizedPoint::new(0.4, 0.6))
+    );
+    assert_eq!(session.stabilization(), StabilizationMode::Off);
+    assert_eq!(fake.active_captures()[0].zoom, 2.0);
+    assert_eq!(fake.active_captures()[0].exposure_bias, 1.25);
+    assert_eq!(
+        fake.active_captures()[0].stabilization,
+        StabilizationMode::Off
+    );
+    assert_eq!(
+        controls
+            .borrow()
+            .last()
+            .map(|ev| (ev.zoom, ev.torch, ev.stabilization)),
+        Some((2.0, TorchMode::Off, StabilizationMode::Off))
+    );
+}
+
+#[component]
+fn ControlsHeadlessProbe() -> impl IntoElement {
+    let session = CameraSession::new(
+        CameraSessionConfig::new()
+            .with_device_id("fake-back")
+            .with_stabilization(StabilizationMode::Auto),
+    );
+    let summary = signal(SharedString::from("init"));
+    let last_error = signal(SharedString::from("none"));
+
+    let format_controls = |s: &CameraSession| {
+        SharedString::from(format!(
+            "state={:?}|zoom={}|torch={:?}:{:.2}|ev={:.2}|focus={:?}|exp={:?}|stab={:?}",
+            s.state(),
+            s.zoom(),
+            s.torch(),
+            s.torch_level(),
+            s.exposure_bias(),
+            s.focus_mode(),
+            s.exposure_mode(),
+            s.stabilization()
+        ))
+    };
+
+    let s_for_state = session.clone();
+    let _state_sub = stored(Some(session.on_state(move |_ev| {
+        summary.set(format_controls(&s_for_state));
+    })));
+    let s_for_controls = session.clone();
+    let _controls_sub = stored(Some(session.on_controls(move |_ev| {
+        summary.set(format_controls(&s_for_controls));
+    })));
+
+    let start_s = session.clone();
+    let apply_s = session.clone();
+    let pause_s = session.clone();
+    let resume_s = session.clone();
+    let switch_s = session.clone();
+    let bad_torch_s = session.clone();
+    let _keep = stored(session);
+
+    nsh_core::element::desktop::window()
+        .id("main")
+        .content(move || {
+            let start_s = start_s.clone();
+            let apply_s = apply_s.clone();
+            let pause_s = pause_s.clone();
+            let resume_s = resume_s.clone();
+            let switch_s = switch_s.clone();
+            let bad_torch_s = bad_torch_s.clone();
+            view()
+                .flex_1()
+                .child(text(move || format!("ctrl:{}", summary.get())))
+                .child(text(move || format!("err:{}", last_error.get())))
+                .child(
+                    view()
+                        .test_id("start")
+                        .on_press(move || {
+                            let s = start_s.clone();
+                            spawn(async move {
+                                let _ = s.start().await;
+                            });
+                        })
+                        .child(text("Start")),
+                )
+                .child(
+                    view()
+                        .test_id("apply")
+                        .on_press(move || {
+                            let s = apply_s.clone();
+                            spawn(async move {
+                                let _ = s.set_zoom(20.0).await;
+                                let _ = s.set_torch_level(0.5).await;
+                                let _ = s.set_exposure_bias(-5.0).await;
+                                let _ = s.focus_at(0.5, 0.5).await;
+                                let _ = s.set_focus_mode(FocusMode::Locked).await;
+                            });
+                        })
+                        .child(text("Apply")),
+                )
+                .child(
+                    view()
+                        .test_id("pause")
+                        .on_press(move || {
+                            let s = pause_s.clone();
+                            spawn(async move {
+                                let _ = s.pause().await;
+                            });
+                        })
+                        .child(text("Pause")),
+                )
+                .child(
+                    view()
+                        .test_id("resume")
+                        .on_press(move || {
+                            let s = resume_s.clone();
+                            spawn(async move {
+                                let _ = s.resume().await;
+                            });
+                        })
+                        .child(text("Resume")),
+                )
+                .child(
+                    view()
+                        .test_id("switch-front")
+                        .on_press(move || {
+                            let s = switch_s.clone();
+                            spawn(async move {
+                                let _ = s.switch_device("fake-front").await;
+                            });
+                        })
+                        .child(text("SwitchFront")),
+                )
+                .child(
+                    view()
+                        .test_id("bad-torch")
+                        .on_press(move || {
+                            let s = bad_torch_s.clone();
+                            spawn(async move {
+                                if let Err(err) = s.set_torch(TorchMode::On).await {
+                                    last_error.set(SharedString::from(err.code()));
+                                }
+                            });
+                        })
+                        .child(text("BadTorch")),
+                )
+        })
+}
+
+#[test]
+fn headless_rust_controls_clamping_persistence_and_background_restore() -> Result<(), String> {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+
+    let mut app = Headless::start(EngineConfig {
+        context: fake.engine_context(),
+        ..EngineConfig::new(Root::of::<ControlsHeadlessProbe>())
+    })
+    .map_err(|error| error.to_string())?;
+
+    app.wait_for("text:ctrl:init")?;
+    app.press("id:start")?;
+    app.wait_for(
+        "text:ctrl:state=Running|zoom=1|torch=Off:0.00|ev=0.00|focus=ContinuousAuto|exp=ContinuousAuto|stab=Auto",
+    )?;
+
+    app.press("id:apply")?;
+    app.wait_for(
+        "text:ctrl:state=Running|zoom=8|torch=On:0.50|ev=-2.00|focus=Locked|exp=ContinuousAuto|stab=Auto",
+    )?;
+
+    app.press("id:pause")?;
+    app.wait_for(
+        "text:ctrl:state=Paused|zoom=8|torch=On:0.50|ev=-2.00|focus=Locked|exp=ContinuousAuto|stab=Auto",
+    )?;
+
+    app.press("id:resume")?;
+    app.wait_for(
+        "text:ctrl:state=Running|zoom=8|torch=On:0.50|ev=-2.00|focus=Locked|exp=ContinuousAuto|stab=Auto",
+    )?;
+
+    app.set_environment("background", |env| {
+        env.lifecycle = Lifecycle::Background;
+    })?;
+    app.wait_for(
+        "text:ctrl:state=Interrupted|zoom=8|torch=On:0.50|ev=-2.00|focus=Locked|exp=ContinuousAuto|stab=Auto",
+    )?;
+    assert!(fake.active_captures().is_empty());
+
+    app.set_environment("active", |env| {
+        env.lifecycle = Lifecycle::Active;
+    })?;
+    app.wait_for(
+        "text:ctrl:state=Running|zoom=8|torch=On:0.50|ev=-2.00|focus=Locked|exp=ContinuousAuto|stab=Auto",
+    )?;
+    assert_eq!(fake.active_captures().len(), 1);
+    assert_eq!(fake.active_captures()[0].zoom, 8.0);
+    assert_eq!(fake.active_captures()[0].torch, TorchMode::On);
+    assert_eq!(fake.active_captures()[0].torch_level, 0.5);
+    assert_eq!(fake.active_captures()[0].exposure_bias, -2.0);
+    assert_eq!(fake.active_captures()[0].focus_mode, FocusMode::Locked);
+    assert_eq!(
+        fake.active_captures()[0].stabilization,
+        StabilizationMode::Auto
+    );
+
+    app.press("id:switch-front")?;
+    app.wait_for(
+        "text:ctrl:state=Running|zoom=2|torch=Off:0.00|ev=-2.00|focus=Locked|exp=ContinuousAuto|stab=Off",
+    )?;
+
+    app.press("id:bad-torch")?;
+    app.wait_for("text:err:ERR_UNSUPPORTED")?;
 
     Ok(())
 }

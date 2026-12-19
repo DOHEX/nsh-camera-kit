@@ -8,6 +8,9 @@ pub const EACCES: &str = "EACCES";
 /// Error code reported when the requested camera device is held by another session or application.
 pub const EBUSY: &str = "EBUSY";
 
+/// Error code reported when a caller passes an invalid or out-of-range argument.
+pub const EINVAL: &str = "EINVAL";
+
 /// Error code reported when a camera hardware or capture pipeline failure occurs.
 pub const EIO: &str = "EIO";
 
@@ -41,6 +44,8 @@ pub enum CameraErrorKind {
     Unavailable,
     /// The requested discrete hardware control is unsupported by the active camera device (`ERR_UNSUPPORTED`).
     Unsupported,
+    /// A caller passed an invalid or out-of-range argument (`EINVAL`).
+    InvalidArgument,
     /// A hardware or capture session I/O failure occurred (`EIO`).
     Io,
 }
@@ -55,6 +60,7 @@ impl CameraErrorKind {
             Self::DeviceNotFound => ENOENT,
             Self::Unavailable => ERR_FEATURE_UNAVAILABLE_ON_PLATFORM,
             Self::Unsupported => ERR_UNSUPPORTED,
+            Self::InvalidArgument => EINVAL,
             Self::Io => EIO,
         }
     }
@@ -69,6 +75,7 @@ impl CameraErrorKind {
             Self::DeviceNotFound => "deviceNotFound",
             Self::Unavailable => "unavailable",
             Self::Unsupported => "unsupported",
+            Self::InvalidArgument => "invalidArgument",
             Self::Io => "io",
         }
     }
@@ -141,6 +148,9 @@ impl CameraErrorCodes {
 
     /// Error code reported when the requested camera device is held by another session or application.
     pub const EBUSY: &'static str = EBUSY;
+
+    /// Error code reported when a caller passes an invalid or out-of-range argument.
+    pub const EINVAL: &'static str = EINVAL;
 
     /// Error code reported when a camera hardware or capture pipeline failure occurs.
     pub const EIO: &'static str = EIO;
