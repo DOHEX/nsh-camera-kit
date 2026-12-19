@@ -46,6 +46,104 @@ struct Lexed {
     comments: Vec<Span>,
 }
 
+impl Lexed {
+    fn enclosing_blocks(&self) -> Vec<Vec<String>> {
+        let code = &self.code;
+        let mut stack: Vec<String> = Vec::new();
+        let mut boundary = 0;
+        let mut enclosing = Vec::with_capacity(self.comments.len());
+        let mut next = 0;
+        for (at, &c) in code.iter().enumerate() {
+            while next < self.comments.len() && self.comments[next].start == at {
+                enclosing.push(stack.clone());
+                next += 1;
+            }
+            match c {
+                '{' => {
+                    let header: String =
+                        code[header_start(code, boundary, at)..at].iter().collect();
+                    stack.push(header.split_whitespace().collect::<Vec<_>>().join(" "));
+                    boundary = at + 1;
+                }
+                '}' => {
+                    stack.pop();
+                    boundary = at + 1;
+                }
+                ';' => boundary = at + 1,
+                _ => {}
+            }
+        }
+        enclosing.resize(self.comments.len(), Vec::new());
+        enclosing
+    }
+
+    fn is_public_doc(&self, path: &str, comment: &Span, enclosing: &[String]) -> bool {
+        match comment.kind {
+            Kind::InnerDoc => path == "src/lib.rs",
+            Kind::OuterDoc if path.starts_with("src/") => {
+                opens_public(&self.code, skip_attributes(&self.code, comment.end))
+                    || in_public_enum(enclosing)
+            }
+            _ => false,
+        }
+    }
+
+    fn text_of(&self, comment: &Span) -> String {
+        self.chars[comment.start..comment.end].iter().collect()
+    }
+
+    fn line_of(&self, at: usize) -> usize {
+        self.chars[..at].iter().filter(|&&c| c == '\n').count() + 1
+    }
+
+    fn owns_its_line(&self, comment: &Span) -> bool {
+        self.chars[..comment.start]
+            .iter()
+            .rev()
+            .take_while(|&&c| c != '\n')
+            .all(|c| c.is_whitespace())
+    }
+
+    fn safety_notes(&self) -> Vec<bool> {
+        let comments = &self.comments;
+        let mut allowed = vec![false; comments.len()];
+        let mut i = 0;
+        while i < comments.len() {
+            let text = self.text_of(&comments[i]);
+            let opens = match comments[i].kind {
+                Kind::Plain => text.starts_with("// SAFETY:"),
+                Kind::OuterDoc => text.trim_end() == "/// # Safety",
+                Kind::InnerDoc => false,
+            };
+            if !opens {
+                i += 1;
+                continue;
+            }
+            let mut last = i;
+            while let Some(next) = comments.get(last + 1) {
+                let continues = next.kind == comments[i].kind
+                    && self.owns_its_line(next)
+                    && self.line_of(next.start) == self.line_of(comments[last].start) + 1;
+                if !continues {
+                    break;
+                }
+                last += 1;
+            }
+            let next_code = skip_attributes(&self.code, comments[last].end);
+            let documents_unsafe = match comments[i].kind {
+                Kind::Plain => statement_contains_unsafe(&self.code, next_code),
+                Kind::OuterDoc => item_line(&self.code, next_code).contains("unsafe fn"),
+                Kind::InnerDoc => false,
+            };
+            if documents_unsafe {
+                allowed[i..=last].fill(true);
+            }
+            i = last + 1;
+        }
+        allowed
+    }
+}
+
 struct Lexer {
     chars: Vec<char>,
     code: Vec<char>,
@@ -217,9 +315,6 @@ impl Lexer {
                 self.line_comment(Kind::Plain);
             } else if self.starts_with("/*") {
                 self.block_comment(false, Kind::Plain);
-            } else if !script && self.starts_with("\"\"\"") {
-                self.at += 3;
-                self.until("\"\"\"");
             } else if matches!(self.peek(0), '"' | '\'') {
                 self.quoted(self.peek(0), true);
             } else if script && self.peek(0) == '`' {
@@ -401,6 +496,16 @@ fn item_line(code: &[char], at: usize) -> String {
     code[at..].iter().take_while(|&&c| c != '\n').collect()
 }
 
+fn statement_contains_unsafe(code: &[char], at: usize) -> bool {
+    let snippet: String = code[at..]
+        .iter()
+        .take_while(|&&c| c != ';' && c != '{' && c != '}')
+        .collect();
+    snippet
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|token| token == "unsafe")
+}
+
 fn opens_public(code: &[char], at: usize) -> bool {
     let line = item_line(code, at);
     line.starts_with("pub") && line.chars().nth(3).is_some_and(char::is_whitespace)
@@ -420,35 +525,6 @@ fn header_start(code: &[char], boundary: usize, open: usize) -> usize {
     skip_attributes(code, start).min(open)
 }
 
-fn enclosing_blocks(lexed: &Lexed) -> Vec<Vec<String>> {
-    let code = &lexed.code;
-    let mut stack: Vec<String> = Vec::new();
-    let mut boundary = 0;
-    let mut enclosing = Vec::with_capacity(lexed.comments.len());
-    let mut next = 0;
-    for (at, &c) in code.iter().enumerate() {
-        while next < lexed.comments.len() && lexed.comments[next].start == at {
-            enclosing.push(stack.clone());
-            next += 1;
-        }
-        match c {
-            '{' => {
-                let header: String = code[header_start(code, boundary, at)..at].iter().collect();
-                stack.push(header.split_whitespace().collect::<Vec<_>>().join(" "));
-                boundary = at + 1;
-            }
-            '}' => {
-                stack.pop();
-                boundary = at + 1;
-            }
-            ';' => boundary = at + 1,
-            _ => {}
-        }
-    }
-    enclosing.resize(lexed.comments.len(), Vec::new());
-    enclosing
-}
-
 fn in_public_enum(enclosing: &[String]) -> bool {
     let is_variant = |header: &String| header.chars().all(|c| c.is_alphanumeric() || c == '_');
     match enclosing {
@@ -456,72 +532,6 @@ fn in_public_enum(enclosing: &[String]) -> bool {
         [.., grandparent, parent] => grandparent.starts_with("pub enum ") && is_variant(parent),
         _ => false,
     }
-}
-
-fn is_public_doc(path: &str, lexed: &Lexed, comment: &Span, enclosing: &[String]) -> bool {
-    match comment.kind {
-        Kind::InnerDoc => path == "src/lib.rs",
-        Kind::OuterDoc if path.starts_with("src/") => {
-            opens_public(&lexed.code, skip_attributes(&lexed.code, comment.end))
-                || in_public_enum(enclosing)
-        }
-        _ => false,
-    }
-}
-
-fn text_of(lexed: &Lexed, comment: &Span) -> String {
-    lexed.chars[comment.start..comment.end].iter().collect()
-}
-
-fn line_of(lexed: &Lexed, at: usize) -> usize {
-    lexed.chars[..at].iter().filter(|&&c| c == '\n').count() + 1
-}
-
-fn owns_its_line(lexed: &Lexed, comment: &Span) -> bool {
-    lexed.chars[..comment.start]
-        .iter()
-        .rev()
-        .take_while(|&&c| c != '\n')
-        .all(|c| c.is_whitespace())
-}
-
-fn safety_notes(lexed: &Lexed) -> Vec<bool> {
-    let comments = &lexed.comments;
-    let mut allowed = vec![false; comments.len()];
-    let mut i = 0;
-    while i < comments.len() {
-        let text = text_of(lexed, &comments[i]);
-        let opens = match comments[i].kind {
-            Kind::Plain => text.starts_with("// SAFETY:"),
-            Kind::OuterDoc => text.trim_end() == "/// # Safety",
-            Kind::InnerDoc => false,
-        };
-        if !opens {
-            i += 1;
-            continue;
-        }
-        let mut last = i;
-        while let Some(next) = comments.get(last + 1) {
-            let continues = next.kind == comments[i].kind
-                && owns_its_line(lexed, next)
-                && line_of(lexed, next.start) == line_of(lexed, comments[last].start) + 1;
-            if !continues {
-                break;
-            }
-            last += 1;
-        }
-        let documents_unsafe = comments[i].kind == Kind::Plain
-            || item_line(
-                &lexed.code,
-                skip_attributes(&lexed.code, comments[last].end),
-            )
-            .contains("unsafe fn");
-        if documents_unsafe {
-            allowed[i..=last].fill(true);
-        }
-        i = last + 1;
-    }
-    allowed
 }
 
 struct Found {
@@ -532,19 +542,19 @@ struct Found {
 
 fn comments_in(path: &str, language: Language, source: &str) -> Vec<Found> {
     let lexed = lex(language, source);
-    let enclosing = enclosing_blocks(&lexed);
+    let enclosing = lexed.enclosing_blocks();
     let safety = if language == Language::Rust {
-        safety_notes(&lexed)
+        lexed.safety_notes()
     } else {
         vec![false; lexed.comments.len()]
     };
     let mut found = Vec::new();
     for ((comment, enclosing), safety) in lexed.comments.iter().zip(&enclosing).zip(safety) {
-        if safety || is_public_doc(path, &lexed, comment, enclosing) {
+        if safety || lexed.is_public_doc(path, comment, enclosing) {
             continue;
         }
-        let first_line = line_of(&lexed, comment.start);
-        let text = text_of(&lexed, comment);
+        let first_line = lexed.line_of(comment.start);
+        let text = lexed.text_of(comment);
         for (offset, line) in text.lines().enumerate() {
             let line = line.trim();
             if !line.is_empty() {
@@ -717,10 +727,16 @@ mod lexer {
 
     #[test]
     fn safety_notes_on_unsafe_code_are_allowed() {
-        let source = "/// Reads.\n///\n/// # Safety\n///\n/// Valid.\nunsafe fn f() {\n    // SAFETY: valid,\n    // as f says.\n    unsafe { g() };\n    // Plain.\n}\n/// # Safety\nfn h() {}\n";
+        let source = "/// Reads.\n///\n/// # Safety\n///\n/// Valid.\nunsafe fn f() {\n    // SAFETY: valid,\n    // as f says.\n    unsafe { g() };\n    // SAFETY: assigned from unsafe.\n    let _ = unsafe { g() };\n    // SAFETY: not actually unsafe.\n    let _ = 1;\n    // Plain.\n}\n/// # Safety\nfn h() {}\n";
         assert_eq!(
             texts("src/x.rs", source),
-            ["/// Reads.", "///", "// Plain.", "/// # Safety"]
+            [
+                "/// Reads.",
+                "///",
+                "// SAFETY: not actually unsafe.",
+                "// Plain.",
+                "/// # Safety",
+            ]
         );
     }
 

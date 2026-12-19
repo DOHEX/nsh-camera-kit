@@ -58,6 +58,20 @@ impl CameraErrorKind {
             Self::Io => EIO,
         }
     }
+
+    /// Returns the stable camelCase discriminator for this failure category.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotDetermined => "notDetermined",
+            Self::Denied => "denied",
+            Self::Undeclared => "undeclared",
+            Self::Busy => "busy",
+            Self::DeviceNotFound => "deviceNotFound",
+            Self::Unavailable => "unavailable",
+            Self::Unsupported => "unsupported",
+            Self::Io => "io",
+        }
+    }
 }
 
 /// An error returned by `nsh-camera-kit` operations.
@@ -109,7 +123,10 @@ impl std::error::Error for CameraError {}
 impl From<CameraError> for JsError {
     fn from(error: CameraError) -> Self {
         let code = error.code();
-        JsError::Error(error.message).with_code(code)
+        let kind = error.kind().as_str();
+        JsError::Error(error.message)
+            .with_code(code)
+            .with("kind", kind)
     }
 }
 

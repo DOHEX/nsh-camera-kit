@@ -1,5 +1,5 @@
 # lefthook (https://lefthook.dev): run `mise install` then `lefthook install`
-# once to enable pre-commit checks locally.
+# once to enable pre-commit and commit-msg checks locally.
 pre-commit:
   commands:
     fmt:
@@ -8,3 +8,8 @@ pre-commit:
     comments:
       glob: "*.{rs,c,h,ts,tsx,sh,xml,ratchet}"
       run: cargo test --locked --test comments -q
+
+commit-msg:
+  commands:
+    conventional:
+      run: cog verify --file {1}

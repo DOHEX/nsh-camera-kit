@@ -105,9 +105,18 @@ jobs:
       - uses: jdx/mise-action@v5
       - uses: actions/cache@v6
         with:
-          path: examples/camera-demo/target
+          path: |
+            examples/camera-demo/.nsh/rust/target
+            examples/camera-demo/.nsh/rust-describe/target
           key: smoke-target-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock', 'examples/camera-demo/nsh.lock') }}
           restore-keys: smoke-target-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('mise.toml') }}-
       - run: nsh check
-      - run: nsh build
+      - name: Build TSX smoke app with zero warnings
+        run: |
+          output="$(nsh build 2>&1)"
+          printf '%s\n' "$output"
+          if printf '%s\n' "$output" | grep -iE '(^|[[:space:]])warn([[:space:]:]|$)' >/dev/null; then
+            echo "::error::nsh build emitted warnings"
+            exit 1
+          fi
       - run: nsh test

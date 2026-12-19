@@ -106,21 +106,31 @@ fn error_code_constants_and_camera_error_map_to_spec_codes() {
     assert_eq!(ERR_UNSUPPORTED, "ERR_UNSUPPORTED");
 
     let cases = [
-        (CameraErrorKind::NotDetermined, "EACCES"),
-        (CameraErrorKind::Denied, "EACCES"),
-        (CameraErrorKind::Undeclared, "ERR_PERMISSION_UNDECLARED"),
-        (CameraErrorKind::Busy, "EBUSY"),
-        (CameraErrorKind::DeviceNotFound, "ENOENT"),
+        (CameraErrorKind::NotDetermined, "EACCES", "notDetermined"),
+        (CameraErrorKind::Denied, "EACCES", "denied"),
+        (
+            CameraErrorKind::Undeclared,
+            "ERR_PERMISSION_UNDECLARED",
+            "undeclared",
+        ),
+        (CameraErrorKind::Busy, "EBUSY", "busy"),
+        (CameraErrorKind::DeviceNotFound, "ENOENT", "deviceNotFound"),
         (
             CameraErrorKind::Unavailable,
             "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
+            "unavailable",
         ),
-        (CameraErrorKind::Unsupported, "ERR_UNSUPPORTED"),
-        (CameraErrorKind::Io, "EIO"),
+        (
+            CameraErrorKind::Unsupported,
+            "ERR_UNSUPPORTED",
+            "unsupported",
+        ),
+        (CameraErrorKind::Io, "EIO", "io"),
     ];
 
-    for (kind, expected_code) in cases {
+    for (kind, expected_code, expected_kind) in cases {
         assert_eq!(kind.code(), expected_code);
+        assert_eq!(kind.as_str(), expected_kind);
         let error = CameraError::new(kind, format!("failed with {expected_code}"));
         assert_eq!(error.kind(), kind);
         assert_eq!(error.code(), expected_code);
@@ -130,6 +140,13 @@ fn error_code_constants_and_camera_error_map_to_spec_codes() {
         let js_error = JsError::from(error);
         assert_eq!(js_error.code(), Some(expected_code));
         assert_eq!(js_error.message(), format!("failed with {expected_code}"));
+        let JsError::Fields(fields) = &js_error else {
+            panic!("expected structured JsError fields");
+        };
+        assert_eq!(
+            fields.field("kind").and_then(nsh_core::JsonValue::as_str),
+            Some(expected_kind)
+        );
     }
 
     let unavailable = CameraError::unavailable("camera capture is unavailable on this platform");
