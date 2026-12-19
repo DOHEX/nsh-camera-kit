@@ -1,14 +1,19 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+#![doc = include_str!("../README.md")]
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+mod camera;
+mod error;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
+use nsh_core::prelude::*;
+
+pub use crate::{
+    camera::Camera,
+    error::{
+        CameraError, CameraErrorCodes, CameraErrorKind, EACCES, EBUSY, EIO, ENOENT,
+        ERR_FEATURE_UNAVAILABLE_ON_PLATFORM, ERR_PERMISSION_UNDECLARED, ERR_UNSUPPORTED,
+    },
+};
+
+#[native_module("nsh-camera-kit")]
+fn native(registry: &mut Registry) {
+    registry.module::<Camera>().module::<CameraErrorCodes>();
 }

@@ -1,0 +1,11 @@
+{
+  "name": "Camera Demo",
+  "id": "dev.dohex.camerademo",
+  "version": "0.1.0",
+  "build": 1,
+  "dependencies": {
+    "nsh-camera-kit": {
+      "path": "../.."
+    }
+  }
+}

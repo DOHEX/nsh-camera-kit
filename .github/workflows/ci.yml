@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+      - run: cargo test --locked
+      - run: cargo package --locked
+
+  msrv:
+    name: Rust 1.97 (rust-version)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --all-targets --locked
+
+  wasm:
+    name: Web (wasm32)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --target wasm32-unknown-unknown --locked -- -D warnings
+
+  android:
+    name: Android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy for Android
+        run: |
+          ndk="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk/aarch64-linux-android26-clang"
+          export CC_aarch64_linux_android="$ndk/aarch64-linux-android26-clang"
+          export AR_aarch64_linux_android="$ndk/llvm-ar"
+          cargo clippy --target aarch64-linux-android --locked -- -D warnings
+
+  apple:
+    name: Apple (macOS, iOS, iOS Simulator)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --target aarch64-apple-darwin --locked -- -D warnings
+      - run: cargo clippy --target aarch64-apple-ios --locked -- -D warnings
+      - run: cargo clippy --target aarch64-apple-ios-sim --locked -- -D warnings
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked -- -D warnings
+
+  smoke:
+    name: TSX Smoke App
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/camera-demo
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        id: rust
+      - uses: Swatinem/rust-cache@v2
+      - uses: jdx/mise-action@v5
+      - uses: actions/cache@v6
+        with:
+          path: examples/camera-demo/target
+          key: smoke-target-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock', 'examples/camera-demo/nsh.lock') }}
+          restore-keys: smoke-target-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('mise.toml') }}-
+      - run: nsh check
+      - run: nsh build
+      - run: nsh test

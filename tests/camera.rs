@@ -1,0 +1,188 @@
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use nsh_camera_kit::{
+    Camera, CameraError, CameraErrorKind, EACCES, EBUSY, EIO, ENOENT,
+    ERR_FEATURE_UNAVAILABLE_ON_PLATFORM, ERR_PERMISSION_UNDECLARED, ERR_UNSUPPORTED,
+};
+use nsh_core::element::declarations;
+use nsh_core::element::description::SetDescription;
+use nsh_core::platform::{Idiom, Os};
+use nsh_core::prelude::*;
+use nsh_engine::{EngineConfig, Environment, Points, Root, Size};
+use nsh_testing::Headless;
+
+#[component]
+fn AvailabilityProbe() -> impl IntoElement {
+    let status = signal(SharedString::from("pending"));
+    spawn(async move {
+        let available = Camera::available().await;
+        status.set(SharedString::from(format!("available:{available}")));
+    });
+    nsh_core::element::desktop::window()
+        .id("main")
+        .content(move || view().flex_1().child(text(status)))
+}
+
+fn block_on_ready<F: Future>(future: F) -> F::Output {
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    match pin!(future).poll(&mut cx) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("expected future to resolve immediately"),
+    }
+}
+
+#[test]
+fn available_returns_false_outside_engine() {
+    assert!(!block_on_ready(Camera::available()));
+}
+
+#[test]
+fn available_resolves_false_on_unsupported_and_unconfigured_headless_targets() -> Result<(), String>
+{
+    let environments = [
+        Environment {
+            os: Os::Web,
+            ..Environment::default()
+        },
+        Environment {
+            os: Os::MacOs,
+            platform: Some("gpui"),
+            ..Environment::default()
+        },
+        Environment {
+            os: Os::Linux,
+            idiom: Idiom::Terminal,
+            cell: Some(Size::new(Points(8.0), Points(16.0))),
+            ..Environment::default()
+        },
+        Environment {
+            os: Os::Ios,
+            ..Environment::default()
+        },
+        Environment {
+            os: Os::Android,
+            ..Environment::default()
+        },
+        Environment {
+            os: Os::MacOs,
+            ..Environment::default()
+        },
+        Environment {
+            os: Os::Windows,
+            ..Environment::default()
+        },
+        Environment {
+            os: Os::Linux,
+            ..Environment::default()
+        },
+    ];
+
+    for environment in environments {
+        let mut app = Headless::start(EngineConfig {
+            environment,
+            ..EngineConfig::new(Root::of::<AvailabilityProbe>())
+        })
+        .map_err(|error| error.to_string())?;
+        app.wait_for("text:available:false")?;
+    }
+
+    Ok(())
+}
+
+#[test]
+fn error_code_constants_and_camera_error_map_to_spec_codes() {
+    assert_eq!(EACCES, "EACCES");
+    assert_eq!(EBUSY, "EBUSY");
+    assert_eq!(EIO, "EIO");
+    assert_eq!(ENOENT, "ENOENT");
+    assert_eq!(
+        ERR_FEATURE_UNAVAILABLE_ON_PLATFORM,
+        "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"
+    );
+    assert_eq!(ERR_PERMISSION_UNDECLARED, "ERR_PERMISSION_UNDECLARED");
+    assert_eq!(ERR_UNSUPPORTED, "ERR_UNSUPPORTED");
+
+    let cases = [
+        (CameraErrorKind::NotDetermined, "EACCES"),
+        (CameraErrorKind::Denied, "EACCES"),
+        (CameraErrorKind::Undeclared, "ERR_PERMISSION_UNDECLARED"),
+        (CameraErrorKind::Busy, "EBUSY"),
+        (CameraErrorKind::DeviceNotFound, "ENOENT"),
+        (
+            CameraErrorKind::Unavailable,
+            "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
+        ),
+        (CameraErrorKind::Unsupported, "ERR_UNSUPPORTED"),
+        (CameraErrorKind::Io, "EIO"),
+    ];
+
+    for (kind, expected_code) in cases {
+        assert_eq!(kind.code(), expected_code);
+        let error = CameraError::new(kind, format!("failed with {expected_code}"));
+        assert_eq!(error.kind(), kind);
+        assert_eq!(error.code(), expected_code);
+        assert_eq!(error.message(), format!("failed with {expected_code}"));
+        assert_eq!(error.to_string(), format!("failed with {expected_code}"));
+
+        let js_error = JsError::from(error);
+        assert_eq!(js_error.code(), Some(expected_code));
+        assert_eq!(js_error.message(), format!("failed with {expected_code}"));
+    }
+
+    let unavailable = CameraError::unavailable("camera capture is unavailable on this platform");
+    assert_eq!(unavailable.kind(), CameraErrorKind::Unavailable);
+    assert_eq!(unavailable.code(), "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM");
+    let std_error: &dyn std::error::Error = &unavailable;
+    assert_eq!(
+        std_error.to_string(),
+        "camera capture is unavailable on this platform"
+    );
+    let js_unavailable = JsError::from(unavailable);
+    assert_eq!(
+        js_unavailable.code(),
+        Some("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM")
+    );
+}
+
+#[test]
+fn tsx_declarations_match_registered_native_module_exports() {
+    let registry = nsh_camera_kit::registry();
+    assert_eq!(registry.specifier(), Some("nsh-camera-kit"));
+    assert_eq!(
+        registry.undocumented(),
+        Vec::<String>::new(),
+        "every TSX export must carry a doc comment"
+    );
+
+    let description = SetDescription::of(&registry).expect("registered native module has metadata");
+    let export_names: Vec<&str> = description
+        .exports
+        .iter()
+        .map(|export| export.name.as_str())
+        .collect();
+    assert_eq!(export_names, ["Camera", "CameraErrorCodes"]);
+
+    let declared = declarations(&registry, &[]);
+    for wanted in [
+        "export interface CameraModule {",
+        "  available(): Promise<boolean>;",
+        "export declare const Camera: CameraModule;",
+        "export interface CameraErrorCodesModule {",
+        "  readonly EACCES: string;",
+        "  readonly EBUSY: string;",
+        "  readonly EIO: string;",
+        "  readonly ENOENT: string;",
+        "  readonly ERR_FEATURE_UNAVAILABLE_ON_PLATFORM: string;",
+        "  readonly ERR_PERMISSION_UNDECLARED: string;",
+        "  readonly ERR_UNSUPPORTED: string;",
+        "export declare const CameraErrorCodes: CameraErrorCodesModule;",
+    ] {
+        assert!(
+            declared.contains(wanted),
+            "missing `{wanted}` in:\n{declared}"
+        );
+    }
+}

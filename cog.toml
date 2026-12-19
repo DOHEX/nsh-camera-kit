@@ -1,0 +1,4 @@
+# cocogitto (https://docs.cocogitto.io): validates Conventional Commits
+# locally and in CI (`cog verify`). Versioning, tags, and changelog headings
+# are managed by release-plz (release-plz.toml).
+tag_prefix = "v"

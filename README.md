@@ -1,0 +1,23 @@
+# nsh-camera-kit
+
+An in-app live camera module (`nshm`) for [Native Shell (NSH)](https://nsh.dev) apps:
+decoupled capture sessions, optional layout-integrated preview, hardware discovery and
+controls, coordinate projection, and live frame lending to Rust consumers.
+
+## Status
+
+Walking skeleton for NSH `0.10.x`:
+
+- Registers the native module under specifier `nsh-camera-kit`.
+- Exposes `Camera.available()` in both Rust (`Camera::available().await`) and TSX
+  (`await Camera.available()`).
+- Exports stable error code constants (`EACCES`, `EBUSY`, `EIO`, `ENOENT`,
+  `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, `ERR_PERMISSION_UNDECLARED`, `ERR_UNSUPPORTED`)
+  in Rust and via `CameraErrorCodes` in TSX, along with `#[non_exhaustive]` Rust error
+  types (`CameraError`, `CameraErrorKind`).
+- Degrades deterministically on unsupported targets (Web, GPUI, TUI, and unconfigured
+  headless runs), resolving `Camera.available()` to `false` without panicking.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0).

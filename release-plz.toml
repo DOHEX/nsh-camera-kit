@@ -1,0 +1,15 @@
+# release-plz (https://release-plz.dev): opens release PRs and publishes
+# to crates.io, pushes git tags, and creates GitHub releases on merge.
+
+[workspace]
+release_always = false
+release_commits = '^(feat|fix|perf|revert)[(!:]|^[a-z]+(\(.*\))?!:'
+git_tag_name = "v{{ version }}"
+git_release_name = "v{{ version }}"
+
+[changelog]
+body = """
+
+## [{{ version }}] - {{ timestamp | date(format="%Y-%m-%d") }}
+{# Entries written under [Unreleased] follow. #}
+"""

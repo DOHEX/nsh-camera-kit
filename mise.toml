@@ -1,0 +1,7 @@
+# Tools pinned for local development and CI (jdx/mise-action).
+[tools]
+# Pinned to the same minor release as nsh-core in Cargo.toml.
+"github:longbridge/nsh" = "0.10.1"
+# Conventional Commits verification (`cog verify`) and pre-commit hooks.
+cocogitto = "7.0.0"
+lefthook = "2.3.3"
