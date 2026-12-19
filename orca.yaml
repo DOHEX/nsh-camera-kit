@@ -1,0 +1,9 @@
+scripts:
+  setup: |
+    set -eu
+    cd "${ORCA_WORKTREE_PATH:-$PWD}"
+    mise trust --quiet ./mise.toml
+    mise install --quiet
+    cargo fetch --locked
+    cargo build --all-targets --locked
+    (cd examples/camera-demo && mise exec -- nsh check)
