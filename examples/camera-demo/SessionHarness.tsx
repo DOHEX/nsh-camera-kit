@@ -24,7 +24,7 @@ function describeError(error: unknown): string {
 function formatSnapshot(session: CameraSession): string {
   const dev = session.device ? session.device.id : "none";
   const fmt = session.format
-    ? `${session.format.width}x${session.format.height}@${session.fps ?? 0}`
+    ? `${session.format.width}x${session.format.height}@${session.format.minFps}-${session.format.maxFps}`
     : "none";
   return [
     `state=${session.state}`,

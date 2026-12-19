@@ -9,8 +9,8 @@ use nsh_core::element::{EngineContext, EngineContextGuard, JsObject, from_json, 
 use nsh_core::fake::Fake;
 
 use crate::backend::{
-    BackendFuture, BackendSessionEvent, BackendSubscription, CameraBackend, CaptureHandle,
-    CaptureStartRequest, DevicesObserver, ScopedBackend, SessionEventObserver,
+    BackendFuture, BackendId, BackendSessionEvent, BackendSubscription, CameraBackend,
+    CaptureHandle, CaptureStartRequest, DevicesObserver, ScopedBackend, SessionEventObserver,
     install_global_backend,
 };
 use crate::error::{CameraError, CameraErrorKind};
@@ -549,8 +549,8 @@ fn notify_observers(observers: &[DevicesObserver], devices: &[CameraDevice]) {
 }
 
 impl CameraBackend for FakeCamera {
-    fn backend_id(&self) -> usize {
-        Arc::as_ptr(&self.state) as usize
+    fn backend_id(&self) -> BackendId {
+        BackendId::new(Arc::as_ptr(&self.state) as usize)
     }
 
     fn available(&self) -> BackendFuture<bool> {

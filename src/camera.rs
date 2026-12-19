@@ -1,17 +1,16 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fmt;
-use std::future::poll_fn;
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Poll, Waker};
 
 use nsh_core::element::{CallCx, Callback, Local, Stop, System, engine_id};
 use nsh_core::prelude::*;
 
 use crate::backend::{BackendSubscription, active_backend, is_surface_supported};
+use crate::channel::EventChannel;
 use crate::types::{Authorization, CameraDevice};
 
 type DirectListener = Rc<dyn Fn(Vec<CameraDevice>)>;
@@ -23,81 +22,9 @@ thread_local! {
 
 static NEXT_DIRECT_ID: AtomicU64 = AtomicU64::new(1);
 
-struct DeviceChannel {
-    state: Mutex<DeviceChannelState>,
-}
-
-struct DeviceChannelState {
-    queue: VecDeque<Vec<CameraDevice>>,
-    closed: bool,
-    waker: Option<Waker>,
-}
-
-impl DeviceChannel {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(DeviceChannelState {
-                queue: VecDeque::new(),
-                closed: false,
-                waker: None,
-            }),
-        }
-    }
-
-    fn push(&self, devices: Vec<CameraDevice>) {
-        let waker = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.closed {
-                return;
-            }
-            state.queue.push_back(devices);
-            state.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-
-    fn close(&self) {
-        let waker = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.closed = true;
-            state.queue.clear();
-            state.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-
-    async fn next(&self) -> Option<Vec<CameraDevice>> {
-        poll_fn(|cx| {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(devices) = state.queue.pop_front() {
-                return Poll::Ready(Some(devices));
-            }
-            if state.closed {
-                return Poll::Ready(None);
-            }
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await
-    }
-}
-
 struct EngineSubscriptionHandle {
     cancelled: Arc<AtomicBool>,
-    channel: Arc<DeviceChannel>,
+    channel: Arc<EventChannel<Vec<CameraDevice>>>,
     backend_slot: Arc<Mutex<Option<BackendSubscription>>>,
 }
 
@@ -105,7 +32,7 @@ impl EngineSubscriptionHandle {
     fn new() -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
-            channel: Arc::new(DeviceChannel::new()),
+            channel: Arc::new(EventChannel::new()),
             backend_slot: Arc::new(Mutex::new(None)),
         }
     }
@@ -187,7 +114,7 @@ impl CameraSubscription {
         }
     }
 
-    /// Stops receiving device-change notifications immediately.
+    /// Stops receiving notifications immediately.
     pub fn unsubscribe(mut self) {
         if let Some(cancel) = self.cancel.take() {
             cancel();

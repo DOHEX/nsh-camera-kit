@@ -135,6 +135,20 @@ fn explicit_format_and_fps_bypass_constraint_heuristics_and_reject_unsupported()
     assert_eq!(unsupported_format.kind(), CameraErrorKind::Unsupported);
     assert_eq!(unsupported_format.code(), ERR_UNSUPPORTED);
 
+    let resolved_without_id = select_camera_format(
+        &devices,
+        &CameraSessionConfig::new()
+            .with_format(CameraFormat::new(1280, 720, 15.0, 60.0))
+            .with_fps(48.0),
+    )
+    .unwrap();
+    assert_eq!(resolved_without_id.device.id, "rear-wide");
+    assert_eq!(
+        resolved_without_id.format,
+        CameraFormat::new(1280, 720, 15.0, 60.0)
+    );
+    assert_eq!(resolved_without_id.fps, 48.0);
+
     let unsupported_fps = select_camera_format(
         &devices,
         &CameraSessionConfig::new()

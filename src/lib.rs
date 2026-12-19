@@ -2,6 +2,7 @@
 
 mod backend;
 mod camera;
+mod channel;
 mod error;
 mod fake;
 mod format;

@@ -169,7 +169,7 @@ fn select_device<'a>(
     }
     devices
         .iter()
-        .min_by(|a, b| compare_devices(a, b, config.facing, config.lens))
+        .min_by(|a, b| compare_devices(a, b, config.facing, config.lens, config.format))
         .ok_or_else(|| CameraError::unavailable("no camera devices are available"))
 }
 
@@ -273,20 +273,34 @@ fn compare_devices(
     b: &CameraDevice,
     facing: Option<CameraFacing>,
     lens: Option<Lens>,
+    explicit_format: Option<CameraFormat>,
 ) -> Ordering {
-    device_rank(a, facing, lens).cmp(&device_rank(b, facing, lens))
+    device_rank(a, facing, lens, explicit_format).cmp(&device_rank(
+        b,
+        facing,
+        lens,
+        explicit_format,
+    ))
 }
 
 fn device_rank(
     device: &CameraDevice,
     facing: Option<CameraFacing>,
     lens: Option<Lens>,
-) -> (bool, bool, bool, bool, u8, u8, &str) {
+    explicit_format: Option<CameraFormat>,
+) -> (bool, bool, bool, bool, bool, u8, u8, &str) {
+    let lacks_explicit_format = explicit_format.is_some_and(|wanted| {
+        !device
+            .formats
+            .iter()
+            .any(|candidate| formats_equal(*candidate, wanted))
+    });
     let lacks_formats = device.formats.is_empty();
     let facing_mismatch = facing.is_some_and(|wanted| device.facing != wanted);
     let lens_mismatch = lens.is_some_and(|wanted| device.lens != wanted);
     let not_default = !device.is_default;
     (
+        lacks_explicit_format,
         lacks_formats,
         facing_mismatch,
         lens_mismatch,

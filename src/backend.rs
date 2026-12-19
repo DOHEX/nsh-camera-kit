@@ -68,8 +68,17 @@ impl Drop for BackendSubscription {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct BackendId(usize);
+
+impl BackendId {
+    pub(crate) const fn new(raw: usize) -> Self {
+        Self(raw)
+    }
+}
+
 pub(crate) trait CameraBackend: Send + Sync {
-    fn backend_id(&self) -> usize;
+    fn backend_id(&self) -> BackendId;
     fn available(&self) -> BackendFuture<bool>;
     fn devices(&self) -> BackendFuture<Vec<CameraDevice>>;
     fn subscribe_devices(&self, observer: DevicesObserver) -> BackendSubscription;
@@ -95,8 +104,8 @@ impl ScopedBackend {
 struct UnavailableBackend;
 
 impl CameraBackend for UnavailableBackend {
-    fn backend_id(&self) -> usize {
-        0
+    fn backend_id(&self) -> BackendId {
+        BackendId::new(0)
     }
 
     fn available(&self) -> BackendFuture<bool> {

@@ -44,7 +44,7 @@ test("CameraSession covers lifecycle, explicit format, switchDevice, idempotent 
   await app.press("id:start-btn");
   await app.waitFor("text:action:start:ok");
   await app.waitFor(
-    "text:snap:state=running|dev=fake-back|fmt=1280x720@60|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=running|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
   );
   expect(await app.fake(FAKE, "activeCaptures")).toEqual([
     {
@@ -58,7 +58,7 @@ test("CameraSession covers lifecycle, explicit format, switchDevice, idempotent 
   await app.press("id:pause-btn");
   await app.waitFor("text:action:pause:ok");
   await app.waitFor(
-    "text:snap:state=paused|dev=fake-back|fmt=1280x720@60|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=paused|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
   );
   expect(await app.fake(FAKE, "activeCaptures")).toEqual([
     {
@@ -72,14 +72,22 @@ test("CameraSession covers lifecycle, explicit format, switchDevice, idempotent 
   await app.press("id:resume-btn");
   await app.waitFor("text:action:resume:ok");
   await app.waitFor(
-    "text:snap:state=running|dev=fake-back|fmt=1280x720@60|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=running|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
   );
 
   await app.press("id:config-explicit-btn");
   await app.waitFor("text:action:configure-explicit:ok");
   await app.waitFor(
-    "text:snap:state=running|dev=fake-back|fmt=1920x1080@24|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=running|dev=fake-back|fmt=1920x1080@15-30|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
   );
+  expect(await app.fake(FAKE, "activeCaptures")).toEqual([
+    {
+      deviceId: "fake-back",
+      format: { width: 1920, height: 1080, minFps: 15, maxFps: 30 },
+      fps: 24,
+      paused: false,
+    },
+  ]);
 
   await app.press("id:config-bad-btn");
   await app.waitFor("text:action:configure-bad:Error:ERR_UNSUPPORTED:unsupported");
@@ -90,7 +98,7 @@ test("CameraSession covers lifecycle, explicit format, switchDevice, idempotent 
   await app.press("id:switch-front-btn");
   await app.waitFor("text:action:switch-front:ok");
   await app.waitFor(
-    "text:snap:state=running|dev=fake-front|fmt=1280x720@30|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=running|dev=fake-front|fmt=1280x720@15-30|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
   );
 
   await app.press("id:stop-btn");
@@ -176,7 +184,7 @@ test("CameraSession honors pauseInBackground true vs false and unsubscribe stops
   await app.setLifecycle("background");
   await app.waitFor("text:interrupts:true:background");
   await app.waitFor(
-    "text:snap:state=interrupted|dev=fake-back|fmt=1280x720@60|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=interrupted|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
   );
   expect(app.shows("text:keepalive:running")).toBe(true);
   expect(await app.fake(FAKE, "activeCaptures")).toEqual([
@@ -191,7 +199,7 @@ test("CameraSession honors pauseInBackground true vs false and unsubscribe stops
   await app.setLifecycle("active");
   await app.waitFor("text:interrupts:true:background,false:background");
   await app.waitFor(
-    "text:snap:state=running|dev=fake-back|fmt=1280x720@60|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
+    "text:snap:state=running|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off|ev=0|focus=continuousAuto|exp=continuousAuto",
   );
   expect(await app.fake(FAKE, "activeCaptures")).toHaveLength(2);
 

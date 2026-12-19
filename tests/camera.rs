@@ -244,7 +244,6 @@ fn tsx_declarations_match_registered_native_module_exports() {
         "  get state(): CameraSessionState;",
         "  get device(): CameraDevice | null;",
         "  get format(): CameraFormat | null;",
-        "  get fps(): number | null;",
         "  get zoom(): number;",
         "  get torch(): TorchMode;",
         "  get exposureBias(): number;",

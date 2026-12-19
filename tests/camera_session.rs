@@ -100,7 +100,6 @@ fn lifecycle_transitions_snapshots_configure_switch_and_idempotent_close() {
     assert_eq!(session.state(), CameraSessionState::Idle);
     assert_eq!(session.device(), None);
     assert_eq!(session.format(), None);
-    assert_eq!(session.fps(), None);
     assert_eq!(session.zoom(), 1.0);
     assert_eq!(session.torch(), TorchMode::Off);
     assert_eq!(session.exposure_bias(), 0.0);
@@ -121,8 +120,8 @@ fn lifecycle_transitions_snapshots_configure_switch_and_idempotent_close() {
         session.format(),
         Some(CameraFormat::new(1280, 720, 15.0, 60.0))
     );
-    assert_eq!(session.fps(), Some(60.0));
     assert_eq!(fake.active_captures().len(), 1);
+    assert_eq!(fake.active_captures()[0].fps, 60.0);
     assert!(!fake.active_captures()[0].paused);
 
     block_on_ready(session.pause()).unwrap();
@@ -146,7 +145,6 @@ fn lifecycle_transitions_snapshots_configure_switch_and_idempotent_close() {
     .unwrap();
     assert_eq!(session.state(), CameraSessionState::Running);
     assert_eq!(session.format(), Some(full_hd));
-    assert_eq!(session.fps(), Some(24.0));
     assert_eq!(fake.active_captures()[0].format, full_hd);
     assert_eq!(fake.active_captures()[0].fps, 24.0);
 
@@ -175,7 +173,6 @@ fn lifecycle_transitions_snapshots_configure_switch_and_idempotent_close() {
     assert_eq!(session.state(), CameraSessionState::Idle);
     assert_eq!(session.device(), None);
     assert_eq!(session.format(), None);
-    assert_eq!(session.fps(), None);
     assert!(fake.active_captures().is_empty());
 
     block_on_ready(session.close());
@@ -670,5 +667,193 @@ fn camera_session_implements_js_value_as_a_typed_component_prop() -> Result<(), 
     app.wait_for("text:prop:Running")?;
     block_on_ready(session.close());
     app.wait_for("text:prop:Closed")?;
+    Ok(())
+}
+
+#[test]
+fn unplugging_device_during_in_flight_start_surfaces_enoent_and_drops_handle() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    fake.set_defer_starts(true);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let errors: Rc<RefCell<Vec<CameraErrorEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let error_sink = errors.clone();
+    let _sub = session.on_error(move |event| error_sink.borrow_mut().push(event));
+
+    let mut start_fut = Box::pin(session.start());
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    assert!(matches!(start_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(session.state(), CameraSessionState::Starting);
+
+    assert!(fake.unplug_device("fake-back"));
+    assert_eq!(session.state(), CameraSessionState::Idle);
+    assert_eq!(errors.borrow().len(), 1);
+    assert_eq!(errors.borrow()[0].code, ENOENT);
+
+    assert!(fake.complete_next_start());
+    let result = match start_fut.as_mut().poll(&mut cx) {
+        Poll::Ready(result) => result,
+        Poll::Pending => panic!("in-flight start should settle after completion"),
+    };
+    assert!(result.is_err());
+    assert_eq!(session.state(), CameraSessionState::Idle);
+    assert!(fake.active_captures().is_empty());
+}
+
+#[test]
+fn background_during_in_flight_resume_and_os_interruption_never_leaves_hardware_running()
+-> Result<(), String> {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+
+    let mut app = Headless::start(EngineConfig {
+        context: fake.engine_context(),
+        ..EngineConfig::new(Root::new::<BackgroundProbe>(|| BackgroundProbeProps {
+            pause_in_background: Prop::from(true),
+        }))
+    })
+    .map_err(|error| error.to_string())?;
+
+    app.wait_for("text:state:Idle;int:none;err:none")?;
+    app.press("id:start")?;
+    app.wait_for("text:state:Running;int:none;err:none")?;
+
+    app.set_environment("bg-1", |env| {
+        env.lifecycle = Lifecycle::Background;
+    })?;
+    app.wait_for("text:state:Interrupted;int:true:Background;err:none")?;
+
+    fake.set_defer_starts(true);
+    app.set_environment("active-deferred", |env| {
+        env.lifecycle = Lifecycle::Active;
+    })?;
+    assert_eq!(fake.pending_start_count(), 1);
+
+    app.set_environment("bg-during-resume", |env| {
+        env.lifecycle = Lifecycle::Background;
+    })?;
+    assert!(fake.complete_next_start());
+    app.set_environment("settle-bg", |env| {
+        env.lifecycle = Lifecycle::Background;
+    })?;
+    assert!(fake.active_captures().is_empty());
+    assert!(
+        app.screen()
+            .shows("state:Interrupted;int:true:Background;err:none")
+    );
+
+    fake.set_defer_starts(false);
+    app.set_environment("active-2", |env| {
+        env.lifecycle = Lifecycle::Active;
+    })?;
+    app.wait_for("text:state:Running;int:true:Background,false:Background;err:none")?;
+
+    fake.inject_interruption(InterruptionReason::System);
+    app.wait_for(
+        "text:state:Interrupted;int:true:Background,false:Background,true:System;err:none",
+    )?;
+
+    app.set_environment("bg-during-os-int", |env| {
+        env.lifecycle = Lifecycle::Background;
+    })?;
+    assert!(fake.active_captures().is_empty());
+
+    fake.end_interruption(InterruptionReason::System);
+    assert!(fake.active_captures().is_empty());
+
+    app.set_environment("active-after-os-int", |env| {
+        env.lifecycle = Lifecycle::Active;
+    })?;
+    app.wait_for(
+        "text:state:Running;int:true:Background,false:Background,true:System,true:Background,false:Background;err:none",
+    )?;
+    assert_eq!(fake.active_captures().len(), 1);
+
+    Ok(())
+}
+
+#[component]
+fn ToggleBackgroundConfigProbe() -> impl IntoElement {
+    let session = CameraSession::new(CameraSessionConfig::new().with_pause_in_background(false));
+    let state_text = signal(SharedString::from("Idle"));
+    let _sub = stored(Some(session.on_state(move |ev: CameraStateEvent| {
+        state_text.set(SharedString::from(format!("{:?}", ev.state)));
+    })));
+    let start_session = session.clone();
+    let enable_bg_pause = session.clone();
+    let _keep = stored(session);
+
+    nsh_core::element::desktop::window()
+        .id("main")
+        .content(move || {
+            let start_session = start_session.clone();
+            let enable_bg_pause = enable_bg_pause.clone();
+            view()
+                .flex_1()
+                .child(text(move || format!("toggle:{}", state_text.get())))
+                .child(
+                    view()
+                        .test_id("start")
+                        .on_press(move || {
+                            let session = start_session.clone();
+                            spawn(async move {
+                                let _ = session.start().await;
+                            });
+                        })
+                        .child(text("Start")),
+                )
+                .child(
+                    view()
+                        .test_id("enable-bg-pause")
+                        .on_press(move || {
+                            let session = enable_bg_pause.clone();
+                            spawn(async move {
+                                let _ = session
+                                    .configure(
+                                        CameraSessionConfig::new().with_pause_in_background(true),
+                                    )
+                                    .await;
+                            });
+                        })
+                        .child(text("EnableBgPause")),
+                )
+        })
+}
+
+#[test]
+fn configure_enabling_pause_in_background_while_backgrounded_suspends_capture() -> Result<(), String>
+{
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+
+    let mut app = Headless::start(EngineConfig {
+        context: fake.engine_context(),
+        ..EngineConfig::new(Root::of::<ToggleBackgroundConfigProbe>())
+    })
+    .map_err(|error| error.to_string())?;
+
+    app.wait_for("text:toggle:Idle")?;
+    app.press("id:start")?;
+    app.wait_for("text:toggle:Running")?;
+
+    app.set_environment("background", |env| {
+        env.lifecycle = Lifecycle::Background;
+    })?;
+    assert_eq!(fake.active_captures().len(), 1);
+
+    app.press("id:enable-bg-pause")?;
+    app.wait_for("text:toggle:Interrupted")?;
+    assert!(fake.active_captures().is_empty());
+
+    app.set_environment("active", |env| {
+        env.lifecycle = Lifecycle::Active;
+    })?;
+    app.wait_for("text:toggle:Running")?;
+    assert_eq!(fake.active_captures().len(), 1);
+
     Ok(())
 }
