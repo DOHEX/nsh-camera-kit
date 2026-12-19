@@ -372,6 +372,9 @@ test("CameraSession runtime controls clamp, validate coords, fail with ERR_UNSUP
     },
   ]);
 
+  await app.waitFor(
+    "text:snap:state=running|dev=fake-front|fmt=1280x720@15-30|zoom=2|torch=off:0|ev=0|focus=continuousAuto@none|exp=locked@none|stab=off",
+  );
   await app.press("id:expose-at-btn");
   await app.waitFor("text:action:expose-at:Error:ERR_UNSUPPORTED:unsupported");
   await app.press("id:ev-high-btn");

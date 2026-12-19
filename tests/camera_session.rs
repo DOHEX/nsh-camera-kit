@@ -1439,3 +1439,78 @@ fn headless_rust_controls_clamping_persistence_and_background_restore() -> Resul
 
     Ok(())
 }
+
+#[test]
+fn hotplug_capability_update_and_stop_emit_controls_reset_events() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let controls: Rc<RefCell<Vec<CameraControlsEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let controls_sink = controls.clone();
+    let _sub = session.on_controls(move |ev| controls_sink.borrow_mut().push(ev));
+
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(block_on_ready(session.set_zoom(6.0)).unwrap(), 6.0);
+    assert_eq!(block_on_ready(session.set_exposure_bias(1.5)).unwrap(), 1.5);
+    block_on_ready(session.expose_at(0.4, 0.6)).unwrap();
+
+    fake.plug_device(
+        CameraDevice::new("fake-back", "Reduced Back", CameraFacing::Back, Lens::Wide)
+            .with_default(true)
+            .with_zoom_range(1.0, 3.0)
+            .with_exposure_point(false)
+            .with_exposure_bias_range(None)
+            .with_formats(vec![CameraFormat::new(1920, 1080, 15.0, 30.0)]),
+    );
+
+    assert_eq!(session.zoom(), 3.0);
+    assert_eq!(session.exposure_bias(), 0.0);
+    assert_eq!(session.exposure_point(), None);
+    let after_update = *controls
+        .borrow()
+        .last()
+        .expect("controls event after hotplug");
+    assert_eq!(after_update.zoom, 3.0);
+    assert_eq!(after_update.exposure_bias, 0.0);
+    assert_eq!(after_update.exposure_point, None);
+
+    block_on_ready(session.stop()).unwrap();
+    assert_eq!(session.zoom(), 1.0);
+    let after_stop = *controls.borrow().last().expect("controls event after stop");
+    assert_eq!(after_stop.zoom, 1.0);
+    assert_eq!(after_stop.torch, TorchMode::Off);
+    assert_eq!(after_stop.stabilization, StabilizationMode::Off);
+}
+
+#[test]
+fn start_clamps_non_unit_min_zoom_and_controls_survive_pause_without_superseded_error() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    fake.set_devices(vec![
+        CameraDevice::new("tele-cam", "Telephoto", CameraFacing::Back, Lens::Telephoto)
+            .with_default(true)
+            .with_zoom_range(2.0, 10.0)
+            .with_formats(vec![CameraFormat::new(1920, 1080, 15.0, 30.0)]),
+    ]);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("tele-cam"));
+    let controls: Rc<RefCell<Vec<CameraControlsEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let controls_sink = controls.clone();
+    let _sub = session.on_controls(move |ev| controls_sink.borrow_mut().push(ev));
+
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(session.zoom(), 2.0);
+    assert_eq!(fake.active_captures()[0].zoom, 2.0);
+    assert_eq!(controls.borrow().len(), 1);
+    assert_eq!(controls.borrow()[0].zoom, 2.0);
+
+    let zoom_fut = session.set_zoom(5.0);
+    block_on_ready(session.pause()).unwrap();
+    let applied = block_on_ready(zoom_fut).unwrap();
+    assert_eq!(applied, 5.0);
+    assert_eq!(session.zoom(), 5.0);
+    assert_eq!(fake.active_captures()[0].zoom, 5.0);
+}
