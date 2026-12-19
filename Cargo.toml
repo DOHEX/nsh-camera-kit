@@ -1,0 +1,7 @@
+[package]
+name = "nsh-camera-kit"
+description = "The in-app camera for Native Shell (NSH) apps, as an nshm: its preview in the layout, its frames lent to Rust, and its controls."
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
