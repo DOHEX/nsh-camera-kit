@@ -113,11 +113,8 @@ fn fake_camera_exposes_availability_and_full_device_metadata_in_headless() -> Re
     Ok(())
 }
 
-#[test]
-fn unsupported_surfaces_remain_unavailable_even_when_fake_camera_is_attached() -> Result<(), String>
-{
-    let fake = FakeCamera::new();
-    let unsupported = [
+fn unsupported_environments() -> [Environment; 3] {
+    [
         Environment {
             os: Os::Web,
             ..Environment::default()
@@ -133,9 +130,14 @@ fn unsupported_surfaces_remain_unavailable_even_when_fake_camera_is_attached() -
             cell: Some(Size::new(Points(8.0), Points(16.0))),
             ..Environment::default()
         },
-    ];
+    ]
+}
 
-    for environment in unsupported {
+#[test]
+fn unsupported_surfaces_remain_unavailable_even_when_fake_camera_is_attached() -> Result<(), String>
+{
+    let fake = FakeCamera::new();
+    for environment in unsupported_environments() {
         let mut app = Headless::start(EngineConfig {
             environment,
             context: fake.engine_context(),
@@ -425,25 +427,7 @@ fn authorization_is_unavailable_on_unsupported_surfaces_even_with_fake_camera() 
     let fake = FakeCamera::new();
     fake.set_authorization(Authorization::Granted);
 
-    let unsupported = [
-        Environment {
-            os: Os::Web,
-            ..Environment::default()
-        },
-        Environment {
-            os: Os::MacOs,
-            platform: Some("gpui"),
-            ..Environment::default()
-        },
-        Environment {
-            os: Os::Linux,
-            idiom: Idiom::Terminal,
-            cell: Some(Size::new(Points(8.0), Points(16.0))),
-            ..Environment::default()
-        },
-    ];
-
-    for environment in unsupported {
+    for environment in unsupported_environments() {
         let mut app = Headless::start(EngineConfig {
             environment,
             context: fake.engine_context(),

@@ -25,7 +25,7 @@ A physical or logical camera endpoint exposed by **Camera** discovery, carrying 
 _Avoid_: InputDevice, HardwareCamera, Sensor
 
 **Lens**:
-The optical role of a **CameraDevice** (`ultraWide`, `wide`, `telephoto`, `multiCam`, `external`), distinguishing multi-camera logical composites from single physical sensors.
+The optical role of a **CameraDevice** (`ultraWide`, `wide`, `telephoto`, `multiCam`, `external`, `unknown`), distinguishing multi-camera logical composites from single physical sensors.
 _Avoid_: CameraType, SensorType
 
 **CameraFormat**:

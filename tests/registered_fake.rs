@@ -141,13 +141,32 @@ fn registered_nsh_fake_drives_camera_through_headless_call_fake() -> Result<(), 
     app.press("id:refresh")?;
     app.wait_for("text:available:false;devices:fake-back,fake-front;auth:Undeclared")?;
 
+    app.call_fake(FAKE_NAME, "setDevices", &[JsonValue::Array(Vec::new())])?;
+    app.wait_for("text:available:false;devices:;auth:Undeclared")?;
+
     app.call_fake(FAKE_NAME, "reset", &[])?;
+    app.wait_for("text:available:false;devices:fake-back,fake-front;auth:Undeclared")?;
     app.press("id:refresh")?;
     app.wait_for("text:available:true;devices:fake-back,fake-front;auth:NotDetermined")?;
     assert_eq!(
         app.call_fake(FAKE_NAME, "authorizationRequestCount", &[])?,
         JsonValue::from(0)
     );
+
+    let post_reset_webcam = CameraDevice::new(
+        "usb-after-reset",
+        "After Reset Cam",
+        CameraFacing::External,
+        Lens::External,
+    );
+    app.call_fake(
+        FAKE_NAME,
+        "plugDevice",
+        &[to_json(&post_reset_webcam).map_err(|error| error.to_string())?],
+    )?;
+    app.wait_for(
+        "text:available:true;devices:fake-back,fake-front,usb-after-reset;auth:NotDetermined",
+    )?;
 
     assert!(app.call_fake(FAKE_NAME, "unknownMethod", &[]).is_err());
 

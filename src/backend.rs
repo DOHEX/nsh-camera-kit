@@ -108,6 +108,9 @@ pub(crate) fn install_global_backend(
 }
 
 pub(crate) fn active_backend() -> Arc<dyn CameraBackend> {
+    if !is_surface_supported() {
+        return default_backend();
+    }
     if let Some(scoped) = engine_context::<ScopedBackend>() {
         return scoped.backend.clone();
     }

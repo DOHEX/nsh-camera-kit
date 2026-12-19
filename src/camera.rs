@@ -15,6 +15,7 @@ use crate::backend::{BackendSubscription, active_backend, is_surface_supported};
 use crate::types::{Authorization, CameraDevice};
 
 type DirectListener = Rc<dyn Fn(Vec<CameraDevice>)>;
+type CancelCallback = Rc<dyn Fn()>;
 
 thread_local! {
     static DIRECT_LISTENERS: RefCell<HashMap<u64, DirectListener>> = RefCell::new(HashMap::new());
@@ -22,7 +23,7 @@ thread_local! {
 
 static NEXT_DIRECT_ID: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) struct DeviceChannel {
+struct DeviceChannel {
     state: Mutex<DeviceChannelState>,
 }
 
@@ -33,7 +34,7 @@ struct DeviceChannelState {
 }
 
 impl DeviceChannel {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         Self {
             state: Mutex::new(DeviceChannelState {
                 queue: VecDeque::new(),
@@ -43,7 +44,7 @@ impl DeviceChannel {
         }
     }
 
-    pub(crate) fn push(&self, devices: Vec<CameraDevice>) {
+    fn push(&self, devices: Vec<CameraDevice>) {
         let waker = {
             let mut state = self
                 .state
@@ -60,7 +61,7 @@ impl DeviceChannel {
         }
     }
 
-    pub(crate) fn close(&self) {
+    fn close(&self) {
         let waker = {
             let mut state = self
                 .state
@@ -75,7 +76,7 @@ impl DeviceChannel {
         }
     }
 
-    pub(crate) async fn next(&self) -> Option<Vec<CameraDevice>> {
+    async fn next(&self) -> Option<Vec<CameraDevice>> {
         poll_fn(|cx| {
             let mut state = self
                 .state
@@ -94,15 +95,71 @@ impl DeviceChannel {
     }
 }
 
-struct TaskCancelGuard {
-    backend_subscription: Arc<BackendSubscription>,
+struct EngineSubscriptionHandle {
+    cancelled: Arc<AtomicBool>,
     channel: Arc<DeviceChannel>,
+    backend_slot: Arc<Mutex<Option<BackendSubscription>>>,
 }
+
+impl EngineSubscriptionHandle {
+    fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            channel: Arc::new(DeviceChannel::new()),
+            backend_slot: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let subscription = self
+            .backend_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(subscription) = subscription {
+            subscription.cancel();
+        }
+        self.channel.close();
+    }
+
+    fn attach_and_spawn(self: &Arc<Self>, deliver: impl Fn(Vec<CameraDevice>) + 'static) {
+        if !is_surface_supported() || self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let tx = self.channel.clone();
+        let subscription = active_backend().subscribe_devices(Arc::new(move |devices| {
+            tx.push(devices);
+        }));
+        {
+            let mut slot = self
+                .backend_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.cancelled.load(Ordering::Acquire) {
+                subscription.cancel();
+                return;
+            }
+            *slot = Some(subscription);
+        }
+        let guard = TaskCancelGuard(self.clone());
+        spawn(async move {
+            let guard = guard;
+            while let Some(devices) = guard.0.channel.next().await {
+                if guard.0.cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                deliver(devices);
+            }
+        });
+    }
+}
+
+struct TaskCancelGuard(Arc<EngineSubscriptionHandle>);
 
 impl Drop for TaskCancelGuard {
     fn drop(&mut self) {
-        self.backend_subscription.cancel();
-        self.channel.close();
+        self.0.cancel();
     }
 }
 
@@ -163,9 +220,6 @@ impl Camera {
     /// Resolves `false` without panicking on unsupported targets (Web, GPUI, TUI, and
     /// headless runs without an active fake camera).
     pub async fn available() -> bool {
-        if !is_surface_supported() {
-            return false;
-        }
         active_backend().available().await
     }
 
@@ -173,9 +227,6 @@ impl Camera {
     ///
     /// Resolves with an empty list on unsupported targets or when no camera backend is active.
     pub async fn devices() -> Vec<CameraDevice> {
-        if !is_surface_supported() {
-            return Vec::new();
-        }
         active_backend().devices().await
     }
 
@@ -188,61 +239,37 @@ impl Camera {
         if !is_surface_supported() {
             return CameraSubscription::inert();
         }
-        let backend = active_backend();
         if engine_id().is_some() {
-            let channel = Arc::new(DeviceChannel::new());
-            let tx = channel.clone();
-            let backend_subscription =
-                Arc::new(backend.subscribe_devices(Arc::new(move |devices| {
-                    tx.push(devices);
-                })));
-            let task_guard = TaskCancelGuard {
-                backend_subscription: backend_subscription.clone(),
-                channel: channel.clone(),
-            };
-            let task = spawn(async move {
-                let _guard = task_guard;
-                while let Some(devices) = _guard.channel.next().await {
-                    listener(devices);
-                }
-            });
-            CameraSubscription::new(move || {
-                backend_subscription.cancel();
-                channel.close();
-                task.cancel();
-            })
-        } else {
-            let id = NEXT_DIRECT_ID.fetch_add(1, Ordering::Relaxed);
-            let owner_thread = std::thread::current().id();
-            DIRECT_LISTENERS.with(|listeners| {
-                listeners.borrow_mut().insert(id, Rc::new(listener));
-            });
-            let backend_subscription = backend.subscribe_devices(Arc::new(move |devices| {
-                if std::thread::current().id() != owner_thread {
-                    return;
-                }
-                let callback =
-                    DIRECT_LISTENERS.with(|listeners| listeners.borrow().get(&id).cloned());
-                if let Some(callback) = callback {
-                    callback(devices);
-                }
-            }));
-            CameraSubscription::new(move || {
-                backend_subscription.cancel();
-                DIRECT_LISTENERS.with(|listeners| {
-                    listeners.borrow_mut().remove(&id);
-                });
-            })
+            let handle = Arc::new(EngineSubscriptionHandle::new());
+            handle.attach_and_spawn(listener);
+            return CameraSubscription::new(move || handle.cancel());
         }
+        let id = NEXT_DIRECT_ID.fetch_add(1, Ordering::Relaxed);
+        let owner_thread = std::thread::current().id();
+        DIRECT_LISTENERS.with(|listeners| {
+            listeners.borrow_mut().insert(id, Rc::new(listener));
+        });
+        let backend_subscription = active_backend().subscribe_devices(Arc::new(move |devices| {
+            if std::thread::current().id() != owner_thread {
+                return;
+            }
+            let callback = DIRECT_LISTENERS.with(|listeners| listeners.borrow().get(&id).cloned());
+            if let Some(callback) = callback {
+                callback(devices);
+            }
+        }));
+        CameraSubscription::new(move || {
+            backend_subscription.cancel();
+            DIRECT_LISTENERS.with(|listeners| {
+                listeners.borrow_mut().remove(&id);
+            });
+        })
     }
 
     /// Resolves with the current camera authorization state without prompting the user.
     ///
     /// Reading authorization never triggers an operating system permission dialog.
     pub async fn authorization() -> Authorization {
-        if !is_surface_supported() {
-            return Authorization::Unavailable;
-        }
         active_backend().authorization().await
     }
 
@@ -251,14 +278,9 @@ impl Camera {
     /// When the current state is `notDetermined`, prompts and resolves with the resulting state;
     /// terminal states resolve unchanged.
     pub async fn request_authorization() -> Authorization {
-        if !is_surface_supported() {
-            return Authorization::Unavailable;
-        }
         active_backend().request_authorization().await
     }
 }
-
-type CancelCallback = Rc<dyn Fn()>;
 
 #[derive(Default)]
 struct JsDeviceSubscriptions {
@@ -301,61 +323,20 @@ impl CameraJs {
         let id = subscriptions.next_id.get();
         subscriptions.next_id.set(id.wrapping_add(1));
 
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let channel = Arc::new(DeviceChannel::new());
-        let backend_slot: Arc<Mutex<Option<BackendSubscription>>> = Arc::new(Mutex::new(None));
-
-        let cancel_inner: Rc<dyn Fn()> = Rc::new({
-            let cancelled = cancelled.clone();
-            let channel = channel.clone();
-            let backend_slot = backend_slot.clone();
-            move || {
-                cancelled.store(true, Ordering::Release);
-                let subscription = backend_slot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take();
-                if let Some(subscription) = subscription {
-                    subscription.cancel();
-                }
-                channel.close();
-            }
+        let handle = Arc::new(EngineSubscriptionHandle::new());
+        let cancel_inner: CancelCallback = Rc::new({
+            let handle = handle.clone();
+            move || handle.cancel()
         });
         subscriptions
             .active
             .borrow_mut()
             .push((id, cancel_inner.clone()));
 
-        let cancelled_start = cancelled.clone();
-        let channel_start = channel.clone();
-        let backend_slot_start = backend_slot.clone();
+        let start_handle = handle;
         cx.start(async move {
-            if !is_surface_supported() || cancelled_start.load(Ordering::Acquire) {
-                return;
-            }
-            let tx = channel_start.clone();
-            let subscription = active_backend().subscribe_devices(Arc::new(move |devices| {
-                tx.push(devices);
-            }));
-            {
-                let mut slot = backend_slot_start
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if cancelled_start.load(Ordering::Acquire) {
-                    subscription.cancel();
-                    return;
-                }
-                *slot = Some(subscription);
-            }
-            let cancelled_loop = cancelled_start;
-            let channel_loop = channel_start;
-            spawn(async move {
-                while let Some(devices) = channel_loop.next().await {
-                    if cancelled_loop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    listener.post(devices);
-                }
+            start_handle.attach_and_spawn(move |devices| {
+                listener.post(devices);
             });
         });
 

@@ -68,6 +68,15 @@ impl Default for FakeCameraState {
     }
 }
 
+impl FakeCameraState {
+    fn snapshot_observers(&self) -> Vec<DevicesObserver> {
+        self.observers
+            .iter()
+            .map(|(_, observer)| observer.clone())
+            .collect()
+    }
+}
+
 /// Test-controlled stand-in that drives [`crate::Camera`] discovery, hotplug, and authorization
 /// in headless tests without camera hardware.
 #[derive(Clone)]
@@ -134,6 +143,34 @@ impl FakeCamera {
         ]
     }
 
+    fn lock_state(&self) -> MutexGuard<'_, FakeCameraState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn mutate_devices(&self, mutate: impl FnOnce(&mut Vec<CameraDevice>) -> bool) -> bool {
+        let notification = {
+            let mut state = self.lock_state();
+            if mutate(&mut state.devices) {
+                Some((state.devices.clone(), state.snapshot_observers()))
+            } else {
+                None
+            }
+        };
+        if let Some((snapshot, observers)) = notification {
+            notify_observers(&observers, &snapshot);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reset_for_install(&self) {
+        let mut state = self.lock_state();
+        *state = FakeCameraState::default();
+    }
+
     /// Returns an [`EngineContext`] wired to this [`FakeCamera`] for isolated headless tests.
     pub fn engine_context(&self) -> EngineContext {
         self.attach_to(EngineContext::default())
@@ -164,151 +201,85 @@ impl FakeCamera {
 
     /// Sets whether [`crate::Camera::available`] resolves `true` on supported surfaces.
     pub fn set_available(&self, available: bool) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .available = available;
+        self.lock_state().available = available;
     }
 
     /// Returns whether this [`FakeCamera`] currently reports availability.
     pub fn is_available(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .available
+        self.lock_state().available
     }
 
     /// Replaces the exposed [`CameraDevice`] list and notifies all active device-change subscribers.
     pub fn set_devices(&self, devices: Vec<CameraDevice>) {
-        let (snapshot, observers) = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.devices = devices;
-            (
-                state.devices.clone(),
-                state
-                    .observers
-                    .iter()
-                    .map(|(_, observer)| observer.clone())
-                    .collect::<Vec<_>>(),
-            )
-        };
-        notify_observers(&observers, &snapshot);
+        self.mutate_devices(|current| {
+            *current = devices;
+            true
+        });
     }
 
     /// Connects `device` (or updates an existing device with the same ID) and notifies active subscribers.
     pub fn plug_device(&self, device: CameraDevice) {
-        let (snapshot, observers) = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(existing) = state
-                .devices
-                .iter_mut()
-                .find(|existing| existing.id == device.id)
-            {
+        self.mutate_devices(|current| {
+            if let Some(existing) = current.iter_mut().find(|existing| existing.id == device.id) {
                 *existing = device;
             } else {
-                state.devices.push(device);
+                current.push(device);
             }
-            (
-                state.devices.clone(),
-                state
-                    .observers
-                    .iter()
-                    .map(|(_, observer)| observer.clone())
-                    .collect::<Vec<_>>(),
-            )
-        };
-        notify_observers(&observers, &snapshot);
+            true
+        });
     }
 
     /// Disconnects the device with the given `id`, notifying active subscribers if one was removed.
     pub fn unplug_device(&self, id: &str) -> bool {
-        let removed = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let before = state.devices.len();
-            state.devices.retain(|device| device.id != id);
-            if state.devices.len() == before {
-                None
-            } else {
-                Some((
-                    state.devices.clone(),
-                    state
-                        .observers
-                        .iter()
-                        .map(|(_, observer)| observer.clone())
-                        .collect::<Vec<_>>(),
-                ))
-            }
-        };
-        if let Some((snapshot, observers)) = removed {
-            notify_observers(&observers, &snapshot);
-            true
-        } else {
-            false
-        }
+        self.mutate_devices(|current| {
+            let before = current.len();
+            current.retain(|device| device.id != id);
+            current.len() != before
+        })
     }
 
     /// Returns a snapshot of the currently configured [`CameraDevice`] list.
     pub fn devices(&self) -> Vec<CameraDevice> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .devices
-            .clone()
+        self.lock_state().devices.clone()
     }
 
     /// Sets the current camera [`Authorization`] state without incrementing request counts.
     pub fn set_authorization(&self, authorization: Authorization) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .authorization = authorization;
+        self.lock_state().authorization = authorization;
     }
 
     /// Returns the current camera [`Authorization`] state.
     pub fn authorization(&self) -> Authorization {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .authorization
+        self.lock_state().authorization
     }
 
     /// Sets the [`Authorization`] state returned when requesting permission from [`Authorization::NotDetermined`].
     pub fn set_request_authorization_outcome(&self, outcome: Authorization) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .request_authorization_outcome = outcome;
+        self.lock_state().request_authorization_outcome = outcome;
     }
 
     /// Returns how many times [`crate::Camera::request_authorization`] has been invoked on this fake.
     pub fn authorization_request_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .authorization_request_count
+        self.lock_state().authorization_request_count
     }
 
-    /// Resets availability, devices, authorization state, and request counters to their defaults.
+    /// Resets availability, devices, authorization state, and request counters to their defaults
+    /// while keeping active hotplug subscriptions connected and notifying them if the device list changed.
     pub fn reset(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.available = true;
-        state.devices = Self::default_devices();
-        state.authorization = Authorization::NotDetermined;
-        state.request_authorization_outcome = Authorization::Granted;
-        state.authorization_request_count = 0;
-        state.observers.clear();
+        let notification = {
+            let mut state = self.lock_state();
+            let defaults = FakeCameraState::default();
+            let devices_changed = state.devices != defaults.devices;
+            state.available = defaults.available;
+            state.devices = defaults.devices;
+            state.authorization = defaults.authorization;
+            state.request_authorization_outcome = defaults.request_authorization_outcome;
+            state.authorization_request_count = defaults.authorization_request_count;
+            devices_changed.then(|| (state.devices.clone(), state.snapshot_observers()))
+        };
+        if let Some((snapshot, observers)) = notification {
+            notify_observers(&observers, &snapshot);
+        }
     }
 }
 
@@ -329,10 +300,7 @@ impl CameraBackend for FakeCamera {
 
     fn subscribe_devices(&self, observer: DevicesObserver) -> BackendSubscription {
         let id = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self.lock_state();
             let id = state.next_observer_id;
             state.next_observer_id = id.wrapping_add(1);
             state.observers.push((id, observer));
@@ -356,10 +324,7 @@ impl CameraBackend for FakeCamera {
 
     fn request_authorization(&self) -> BackendFuture<Authorization> {
         let next = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self.lock_state();
             state.authorization_request_count += 1;
             if state.authorization == Authorization::NotDetermined {
                 state.authorization = state.request_authorization_outcome;
@@ -395,7 +360,10 @@ fn expect_arg_count(method: &str, args: &[JsonValue], expected: usize) -> Result
 
 impl Fake for RegisteredFake {
     fn install(&self) {
-        self.camera.reset();
+        let _lock = install_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.camera.reset_for_install();
         install_global_backend(Some(Arc::new(self.camera.clone())));
     }
 
