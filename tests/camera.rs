@@ -3,7 +3,7 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use nsh_camera_kit::{
-    Camera, CameraError, CameraErrorKind, EACCES, EBUSY, EIO, ENOENT,
+    Authorization, Camera, CameraError, CameraErrorKind, EACCES, EBUSY, EIO, ENOENT,
     ERR_FEATURE_UNAVAILABLE_ON_PLATFORM, ERR_PERMISSION_UNDECLARED, ERR_UNSUPPORTED,
 };
 use nsh_core::element::declarations;
@@ -37,6 +37,15 @@ fn block_on_ready<F: Future>(future: F) -> F::Output {
 #[test]
 fn available_returns_false_outside_engine() {
     assert!(!block_on_ready(Camera::available()));
+    assert!(block_on_ready(Camera::devices()).is_empty());
+    assert_eq!(
+        block_on_ready(Camera::authorization()),
+        Authorization::Unavailable
+    );
+    assert_eq!(
+        block_on_ready(Camera::request_authorization()),
+        Authorization::Unavailable
+    );
 }
 
 #[test]
@@ -186,7 +195,38 @@ fn tsx_declarations_match_registered_native_module_exports() {
     for wanted in [
         "export interface CameraModule {",
         "  available(): Promise<boolean>;",
+        "  devices(): Promise<(CameraDevice)[]>;",
+        "  onDevicesChange(listener: (devices: (CameraDevice)[]) => void): () => void;",
+        "  authorization(): Promise<Authorization>;",
+        "  requestAuthorization(): Promise<Authorization>;",
         "export declare const Camera: CameraModule;",
+        "export interface CameraDevice {",
+        "  id: string;",
+        "  label: string;",
+        "  facing: CameraFacing;",
+        "  lens: Lens;",
+        "  isDefault: boolean;",
+        "  hasTorch: boolean;",
+        "  supportsTorchLevel: boolean;",
+        "  minZoom: number;",
+        "  maxZoom: number;",
+        "  opticalZoomSwitchFactors: (number)[];",
+        "  supportsFocusPoint: boolean;",
+        "  supportsExposurePoint: boolean;",
+        "  exposureBiasRange?: ExposureBiasRange | null;",
+        "  supportsStabilization: boolean;",
+        "  formats: (CameraFormat)[];",
+        "export interface CameraFormat {",
+        "  width: number;",
+        "  height: number;",
+        "  minFps: number;",
+        "  maxFps: number;",
+        "export interface ExposureBiasRange {",
+        "  min: number;",
+        "  max: number;",
+        "export type CameraFacing = \"back\" | \"front\" | \"external\" | \"unknown\";",
+        "export type Lens = \"ultraWide\" | \"wide\" | \"telephoto\" | \"multiCam\" | \"external\" | \"unknown\";",
+        "export type Authorization = \"granted\" | \"notDetermined\" | \"denied\" | \"restricted\" | \"undeclared\" | \"unavailable\";",
         "export interface CameraErrorCodesModule {",
         "  readonly EACCES: string;",
         "  readonly EBUSY: string;",

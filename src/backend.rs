@@ -1,0 +1,138 @@
+use std::future::{Future, ready};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+use nsh_core::platform::{Idiom, Os};
+use nsh_core::prelude::{engine_context, idiom, platform_name, try_os, untracked};
+
+use crate::types::{Authorization, CameraDevice};
+
+pub(crate) type BackendFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+pub(crate) type DevicesObserver = Arc<dyn Fn(Vec<CameraDevice>) + Send + Sync>;
+
+pub(crate) struct BackendSubscription {
+    cancel: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl BackendSubscription {
+    pub(crate) fn new(cancel: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            cancel: Mutex::new(Some(Box::new(cancel))),
+        }
+    }
+
+    pub(crate) fn inert() -> Self {
+        Self {
+            cancel: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        let cancel = self
+            .cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(cancel) = cancel {
+            cancel();
+        }
+    }
+}
+
+impl Drop for BackendSubscription {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+pub(crate) trait CameraBackend: Send + Sync {
+    fn available(&self) -> BackendFuture<bool>;
+    fn devices(&self) -> BackendFuture<Vec<CameraDevice>>;
+    fn subscribe_devices(&self, observer: DevicesObserver) -> BackendSubscription;
+    fn authorization(&self) -> BackendFuture<Authorization>;
+    fn request_authorization(&self) -> BackendFuture<Authorization>;
+}
+
+pub(crate) struct ScopedBackend {
+    backend: Arc<dyn CameraBackend>,
+}
+
+impl ScopedBackend {
+    pub(crate) fn new(backend: Arc<dyn CameraBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+struct UnavailableBackend;
+
+impl CameraBackend for UnavailableBackend {
+    fn available(&self) -> BackendFuture<bool> {
+        Box::pin(ready(false))
+    }
+
+    fn devices(&self) -> BackendFuture<Vec<CameraDevice>> {
+        Box::pin(ready(Vec::new()))
+    }
+
+    fn subscribe_devices(&self, _observer: DevicesObserver) -> BackendSubscription {
+        BackendSubscription::inert()
+    }
+
+    fn authorization(&self) -> BackendFuture<Authorization> {
+        Box::pin(ready(Authorization::Unavailable))
+    }
+
+    fn request_authorization(&self) -> BackendFuture<Authorization> {
+        Box::pin(ready(Authorization::Unavailable))
+    }
+}
+
+static GLOBAL_BACKEND: OnceLock<RwLock<Option<Arc<dyn CameraBackend>>>> = OnceLock::new();
+
+fn global_backend_slot() -> &'static RwLock<Option<Arc<dyn CameraBackend>>> {
+    GLOBAL_BACKEND.get_or_init(|| RwLock::new(None))
+}
+
+fn default_backend() -> Arc<dyn CameraBackend> {
+    static DEFAULT: OnceLock<Arc<dyn CameraBackend>> = OnceLock::new();
+    DEFAULT.get_or_init(|| Arc::new(UnavailableBackend)).clone()
+}
+
+pub(crate) fn install_global_backend(
+    backend: Option<Arc<dyn CameraBackend>>,
+) -> Option<Arc<dyn CameraBackend>> {
+    let mut slot = global_backend_slot()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::replace(&mut *slot, backend)
+}
+
+pub(crate) fn active_backend() -> Arc<dyn CameraBackend> {
+    if let Some(scoped) = engine_context::<ScopedBackend>() {
+        return scoped.backend.clone();
+    }
+    if let Some(installed) = global_backend_slot()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+    {
+        return installed;
+    }
+    default_backend()
+}
+
+pub(crate) fn is_surface_supported() -> bool {
+    let Some(os) = try_os() else {
+        return true;
+    };
+    if os == Os::Web {
+        return false;
+    }
+    if platform_name() == "gpui" {
+        return false;
+    }
+    if untracked(idiom) == Idiom::Terminal {
+        return false;
+    }
+    true
+}
