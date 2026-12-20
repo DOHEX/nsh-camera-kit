@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "nsh-camera-kit",
+      "version": "0.1.0",
+      "path": "../..",
+      "module": "nsh-camera-kit"
+    }
+  ]
+}

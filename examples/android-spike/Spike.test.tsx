@@ -1,0 +1,15 @@
+import { expect, open, test } from "nsh/test";
+
+const STEP_TIMEOUT = 120_000;
+
+test("NDK Camera2 renders live preview into a TextureView, lends YUV_420_888 frames, and releases every handle", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("text:status:running", { timeout: STEP_TIMEOUT });
+  await app.waitFor("text:preview:live", { timeout: STEP_TIMEOUT });
+  await app.waitFor("text:yuv:valid", { timeout: STEP_TIMEOUT });
+  expect(app.shows("text:error:none")).toBe(true);
+
+  await app.press("id:stop-btn");
+  await app.waitFor("text:status:released", { timeout: STEP_TIMEOUT });
+  await app.waitFor("text:release:clean", { timeout: STEP_TIMEOUT });
+}, 8 * STEP_TIMEOUT);
