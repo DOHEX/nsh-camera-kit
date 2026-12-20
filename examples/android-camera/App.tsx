@@ -1,4 +1,4 @@
-import { cleanup, mount, signal, Text, View } from "nsh";
+import { cleanup, effect, mount, signal, Storage, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import {
   Camera,
@@ -100,6 +100,26 @@ function App() {
   }, REFRESH_MS);
   cleanup(() => clearInterval(refresh));
 
+  const published: [string, () => string][] = [
+    ["available", available],
+    ["auth", authorization],
+    ["state", state],
+    ["action", action],
+    ["open", openCameras],
+    ["devices", devices],
+    ["active", () => summarizeActive(active())],
+    ["format", () => JSON.stringify(format())],
+    ["frames", () => JSON.stringify(frames())],
+    ["geometry", () => summarizeGeometry(geometry())],
+    ["previews", () => JSON.stringify(previews())],
+  ];
+  void Storage.clear();
+  for (const [key, read] of published) {
+    effect(() => {
+      void Storage.setItem(key, read());
+    });
+  }
+
   const run = (tag: string, task: () => Promise<unknown>) => {
     const settle = (result: string) => {
       actions.update((count) => count + 1);
@@ -114,7 +134,7 @@ function App() {
 
   return (
     <View class="flex-1 gap-1 bg-background p-2 pt-[env(safe-area-inset-top)]">
-      <View class="h-[200px] flex-row gap-1">
+      <View class="h-[160px] flex-row gap-1">
         <CameraView
           session={session}
           accessibilityLabel="Main preview"
@@ -125,70 +145,60 @@ function App() {
           <CameraView session={session} fit="contain" accessibilityLabel="Second preview" class="flex-1" />
         </If>
       </View>
-      <Text testID="available" class="text-xs">{`available:${available()}`}</Text>
-      <Text testID="auth" class="text-xs">{`auth:${authorization()}`}</Text>
-      <Text testID="state" class="text-xs">{`state:${state()}`}</Text>
-      <Text testID="action" class="text-xs">{`action:${action()}`}</Text>
-      <Text testID="open" class="text-xs">{`open:${openCameras()}`}</Text>
-      <Text testID="devices" class="text-xs">{`devices:${devices()}`}</Text>
-      <Text testID="active" class="text-xs">{`active:${summarizeActive(active())}`}</Text>
-      <Text testID="format" class="text-xs">{`format:${JSON.stringify(format())}`}</Text>
-      <Text testID="frames" class="text-xs">{`frames:${JSON.stringify(frames())}`}</Text>
-      <Text testID="geometry" class="text-xs">{`geometry:${summarizeGeometry(geometry())}`}</Text>
-      <Text testID="previews" class="text-xs">{`previews:${JSON.stringify(previews())}`}</Text>
       <View class="flex-row flex-wrap gap-1">
         <Button testID="start" onPress={() => run("start", () => session.start())}>
-          <Text class="text-xs">Start</Text>
+          <Text class="text-[10px]">Start</Text>
         </Button>
         <Button testID="pause" onPress={() => run("pause", () => session.pause())}>
-          <Text class="text-xs">Pause</Text>
+          <Text class="text-[10px]">Pause</Text>
         </Button>
         <Button testID="resume" onPress={() => run("resume", () => session.resume())}>
-          <Text class="text-xs">Resume</Text>
+          <Text class="text-[10px]">Resume</Text>
         </Button>
         <Button testID="zoom-max" onPress={() => run("zoom", () => session.setZoom(1000))}>
-          <Text class="text-xs">Zoom max</Text>
+          <Text class="text-[10px]">Zoom max</Text>
         </Button>
         <Button testID="zoom-min" onPress={() => run("zoom", () => session.setZoom(0))}>
-          <Text class="text-xs">Zoom min</Text>
+          <Text class="text-[10px]">Zoom min</Text>
         </Button>
         <Button testID="bias-max" onPress={() => run("bias", () => session.setExposureBias(maxBias() + 10))}>
-          <Text class="text-xs">Bias max</Text>
+          <Text class="text-[10px]">Bias max</Text>
         </Button>
         <Button testID="bias-zero" onPress={() => run("bias", () => session.setExposureBias(0))}>
-          <Text class="text-xs">Bias zero</Text>
+          <Text class="text-[10px]">Bias zero</Text>
         </Button>
         <Button testID="torch-on" onPress={() => run("torch", () => session.setTorch("on"))}>
-          <Text class="text-xs">Torch on</Text>
+          <Text class="text-[10px]">Torch on</Text>
         </Button>
         <Button testID="torch-off" onPress={() => run("torch", () => session.setTorch("off"))}>
-          <Text class="text-xs">Torch off</Text>
+          <Text class="text-[10px]">Torch off</Text>
         </Button>
         <Button testID="focus" onPress={() => run("focus", () => session.focusAt(0.5, 0.5))}>
-          <Text class="text-xs">Focus</Text>
+          <Text class="text-[10px]">Focus</Text>
         </Button>
         <Button testID="expose" onPress={() => run("expose", () => session.exposeAt(0.25, 0.75))}>
-          <Text class="text-xs">Expose</Text>
+          <Text class="text-[10px]">Expose</Text>
         </Button>
         <Button testID="lock-focus" onPress={() => run("lockFocus", () => session.setFocusMode("locked"))}>
-          <Text class="text-xs">Lock focus</Text>
+          <Text class="text-[10px]">Lock focus</Text>
         </Button>
         <Button testID="auto-focus" onPress={() => run("autoFocus", () => session.setFocusMode("continuousAuto"))}>
-          <Text class="text-xs">Auto focus</Text>
+          <Text class="text-[10px]">Auto focus</Text>
         </Button>
         <Button testID="second-view" onPress={() => showSecond.update((shown) => !shown)}>
-          <Text class="text-xs">Second view</Text>
+          <Text class="text-[10px]">Second view</Text>
         </Button>
         <Button testID="compete" onPress={() => run("compete", () => competitor.start())}>
-          <Text class="text-xs">Compete</Text>
+          <Text class="text-[10px]">Compete</Text>
         </Button>
         <Button testID="stop" onPress={() => run("stop", () => session.stop())}>
-          <Text class="text-xs">Stop</Text>
+          <Text class="text-[10px]">Stop</Text>
         </Button>
         <Button testID="close" onPress={() => run("close", () => session.close())}>
-          <Text class="text-xs">Close</Text>
+          <Text class="text-[10px]">Close</Text>
         </Button>
       </View>
+      <Text testID="status" class="text-xs">{`state:${state()} action:${action()} open:${openCameras()}`}</Text>
     </View>
   );
 }

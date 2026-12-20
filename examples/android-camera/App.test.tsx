@@ -56,17 +56,26 @@ type Preview = {
 type Geometry = { frameWidth: number; frameHeight: number; rotation: string; fit: string; mirrored: boolean };
 
 function field(app: App, name: string): string {
-  const prefix = `${name}:`;
-  const text = app.texts().find((entry) => entry.startsWith(prefix));
-  return text === undefined ? "" : text.slice(prefix.length);
+  return app.storage()[name] ?? "";
 }
 
-function json<T>(app: App, name: string): T {
-  return JSON.parse(field(app, name)) as T;
+async function reads(app: App, name: string, value: string): Promise<void> {
+  await app.waitUntil(() => field(app, name) === value, { timeout: STEP_TIMEOUT });
+}
+
+function json<T>(app: App, name: string): T | null {
+  const raw = field(app, name);
+  return raw === "" ? null : (JSON.parse(raw) as T);
+}
+
+function required<T>(app: App, name: string): T {
+  const value = json<T>(app, name);
+  if (value === null) throw new Error(`the app has not published ${name}`);
+  return value;
 }
 
 function frames(app: App): Frames {
-  return json<Frames | null>(app, "frames") ?? {
+  return json<Frames>(app, "frames") ?? {
     count: 0,
     width: 0,
     height: 0,
@@ -81,7 +90,7 @@ function frames(app: App): Frames {
 }
 
 function previews(app: App): Preview[] {
-  return json<Preview[]>(app, "previews");
+  return json<Preview[]>(app, "previews") ?? [];
 }
 
 function painted(preview: Preview | undefined): boolean {
@@ -111,11 +120,11 @@ async function framesGrow(app: App, by: number): Promise<void> {
 
 test("the NDK Camera2 backend previews in a TextureView, lends frames, pauses, applies controls, hands off views and releases the camera", async () => {
   const app = await open("./App.tsx");
-  await app.waitFor("text:available:true", { timeout: STEP_TIMEOUT });
-  await app.waitFor("text:auth:granted", { timeout: STEP_TIMEOUT });
-  await app.waitUntil(() => json<DeviceSummary[]>(app, "devices").length > 0, { timeout: STEP_TIMEOUT });
+  await reads(app, "available", "true");
+  await reads(app, "auth", "granted");
+  await app.waitUntil(() => field(app, "devices").startsWith("[{"), { timeout: STEP_TIMEOUT });
 
-  const devices = json<DeviceSummary[]>(app, "devices");
+  const devices = required<DeviceSummary[]>(app, "devices");
   const back = devices.find((device) => device.facing === "back");
   expect(back).toBeDefined();
   expect(back?.isDefault).toBe(true);
@@ -126,13 +135,13 @@ test("the NDK Camera2 backend previews in a TextureView, lends frames, pauses, a
   expect(field(app, "open")).toBe("none");
 
   expect(await act(app, "start")).toBe("ok");
-  await app.waitFor("text:state:running", { timeout: STEP_TIMEOUT });
-  const active = json<ActiveDevice>(app, "active");
+  await reads(app, "state", "running");
+  const active = required<ActiveDevice>(app, "active");
   expect(active.id).toBe(back?.id);
-  await app.waitFor(`text:open:${active.id}`, { timeout: STEP_TIMEOUT });
+  await reads(app, "open", active.id);
 
   await framesGrow(app, LIVE_FRAMES);
-  const format = json<Format>(app, "format");
+  const format = required<Format>(app, "format");
   const lent = frames(app);
   expect(lent.width).toBe(format.width);
   expect(lent.height).toBe(format.height);
@@ -143,7 +152,7 @@ test("the NDK Camera2 backend previews in a TextureView, lends frames, pauses, a
   expect(lent.timestampsIncrease).toBe(true);
 
   await app.waitUntil(() => field(app, "geometry") !== "none", { timeout: STEP_TIMEOUT });
-  const geometry = json<Geometry>(app, "geometry");
+  const geometry = required<Geometry>(app, "geometry");
   expect(geometry.frameWidth).toBe(format.width);
   expect(geometry.frameHeight).toBe(format.height);
   expect(geometry.rotation).toBe(lent.rotation);
@@ -153,7 +162,7 @@ test("the NDK Camera2 backend previews in a TextureView, lends frames, pauses, a
   await previewAdvances(app, 0);
 
   expect(await act(app, "pause")).toBe("ok");
-  await app.waitFor("text:state:paused", { timeout: STEP_TIMEOUT });
+  await reads(app, "state", "paused");
   await app.wait(SETTLE_MS);
   const held = frames(app).count;
   const heldPicture = previews(app)[0];
@@ -165,7 +174,7 @@ test("the NDK Camera2 backend previews in a TextureView, lends frames, pauses, a
   expect(field(app, "open")).toBe(active.id);
 
   expect(await act(app, "resume")).toBe("ok");
-  await app.waitFor("text:state:running", { timeout: STEP_TIMEOUT });
+  await reads(app, "state", "running");
   await framesGrow(app, LIVE_FRAMES);
   await previewAdvances(app, 0);
 
@@ -212,8 +221,8 @@ test("the NDK Camera2 backend previews in a TextureView, lends frames, pauses, a
   expect(field(app, "open")).toBe(active.id);
 
   expect(await act(app, "close")).toBe("ok");
-  await app.waitFor("text:state:closed", { timeout: STEP_TIMEOUT });
-  await app.waitFor("text:open:none", { timeout: STEP_TIMEOUT });
+  await reads(app, "state", "closed");
+  await reads(app, "open", "none");
   const closed = frames(app).count;
   await app.wait(SETTLE_MS);
   expect(frames(app).count).toBe(closed);
