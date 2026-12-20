@@ -22,7 +22,33 @@ pub(crate) struct CaptureStartRequest {
     pub(crate) format: CameraFormat,
     pub(crate) fps: f64,
     pub(crate) stabilization: StabilizationMode,
-    pub(crate) pixel_format: Option<PixelFormatKind>,
+    pub(crate) pixel_format: Arc<PreferredPixelFormat>,
+}
+
+pub(crate) struct PreferredPixelFormat {
+    format: Mutex<Option<PixelFormatKind>>,
+}
+
+impl PreferredPixelFormat {
+    pub(crate) fn new() -> Self {
+        Self {
+            format: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<PixelFormatKind> {
+        *self
+            .format
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn set(&self, format: Option<PixelFormatKind>) {
+        *self
+            .format
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = format;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -41,7 +67,6 @@ pub(crate) trait CaptureHandle: Send + Sync {
         stabilization: StabilizationMode,
     ) -> BackendFuture<Result<StabilizationMode, CameraError>>;
     fn effective_stabilization(&self) -> StabilizationMode;
-    fn request_pixel_format(&self, pixel_format: Option<PixelFormatKind>);
     fn set_zoom(&self, zoom: f64) -> BackendFuture<Result<f64, CameraError>>;
     fn set_torch(&self, mode: TorchMode) -> BackendFuture<Result<(), CameraError>>;
     fn set_torch_level(&self, level: f64) -> BackendFuture<Result<f64, CameraError>>;

@@ -84,6 +84,10 @@ impl<'a> Plane<'a> {
     fn sample(&self, x: usize, y: usize) -> u8 {
         self.data[y * self.row_stride + x * self.pixel_stride]
     }
+
+    fn samples_from(&self, x: usize, y: usize) -> &'a [u8] {
+        &self.data[y * self.row_stride + x * self.pixel_stride..]
+    }
 }
 
 impl fmt::Debug for Plane<'_> {
@@ -161,6 +165,17 @@ impl FrameRect {
     }
 }
 
+enum LumaSource<'a> {
+    Stored(Plane<'a>),
+    DerivedFromBgra(Plane<'a>),
+}
+
+#[derive(Clone, Copy)]
+struct Grid {
+    columns: usize,
+    rows: usize,
+}
+
 struct Crop {
     x: usize,
     y: usize,
@@ -198,22 +213,26 @@ impl<'a> Frame<'a> {
                 "frame dimensions {width}x{height} must be non-zero"
             )));
         }
-        let columns = width as usize;
-        let rows = height as usize;
-        let chroma_columns = columns.div_ceil(2);
-        let chroma_rows = rows.div_ceil(2);
+        let luma = Grid {
+            columns: width as usize,
+            rows: height as usize,
+        };
+        let chroma = Grid {
+            columns: luma.columns.div_ceil(2),
+            rows: luma.rows.div_ceil(2),
+        };
         match pixels {
             PixelFormat::Yuv420 { y, u, v } => {
-                validate_plane("Y", &y, columns, rows, 1)?;
-                validate_plane("U", &u, chroma_columns, chroma_rows, 1)?;
-                validate_plane("V", &v, chroma_columns, chroma_rows, 1)?;
+                validate_plane("Y", &y, luma, 1)?;
+                validate_plane("U", &u, chroma, 1)?;
+                validate_plane("V", &v, chroma, 1)?;
             }
             PixelFormat::Nv12 { y, uv } => {
-                validate_plane("Y", &y, columns, rows, 1)?;
-                validate_plane("UV", &uv, chroma_columns, chroma_rows, 2)?;
+                validate_plane("Y", &y, luma, 1)?;
+                validate_plane("UV", &uv, chroma, 2)?;
             }
             PixelFormat::Bgra(bgra) => {
-                validate_plane("BGRA", &bgra, columns, rows, 4)?;
+                validate_plane("BGRA", &bgra, luma, 4)?;
             }
             PixelFormat::Yuy2(yuy2) => {
                 if yuy2.pixel_stride != 2 {
@@ -222,7 +241,11 @@ impl<'a> Frame<'a> {
                         yuy2.pixel_stride
                     )));
                 }
-                validate_extent("YUY2", &yuy2, chroma_columns, rows, 4, 4)?;
+                let pairs = Grid {
+                    columns: chroma.columns,
+                    rows: luma.rows,
+                };
+                validate_extent("YUY2", &yuy2, pairs, 4, 4)?;
             }
         }
         Ok(Self {
@@ -289,10 +312,17 @@ impl<'a> Frame<'a> {
     /// plane with pixel stride `2` for [`PixelFormat::Yuy2`], and `None` for
     /// [`PixelFormat::Bgra`].
     pub const fn luma_plane(&self) -> Option<Plane<'a>> {
+        match self.luma_source() {
+            LumaSource::Stored(luma) => Some(luma),
+            LumaSource::DerivedFromBgra(_) => None,
+        }
+    }
+
+    const fn luma_source(&self) -> LumaSource<'a> {
         match self.pixels {
-            PixelFormat::Yuv420 { y, .. } | PixelFormat::Nv12 { y, .. } => Some(y),
-            PixelFormat::Yuy2(packed) => Some(packed),
-            PixelFormat::Bgra(_) => None,
+            PixelFormat::Yuv420 { y, .. } | PixelFormat::Nv12 { y, .. } => LumaSource::Stored(y),
+            PixelFormat::Yuy2(packed) => LumaSource::Stored(packed),
+            PixelFormat::Bgra(bgra) => LumaSource::DerivedFromBgra(bgra),
         }
     }
 
@@ -308,26 +338,16 @@ impl<'a> Frame<'a> {
         if crop.area() == 0 {
             return Ok(());
         }
-        let (plane, bgra) = match self.pixels {
-            PixelFormat::Bgra(bgra) => (bgra, true),
-            PixelFormat::Yuv420 { y, .. } | PixelFormat::Nv12 { y, .. } => (y, false),
-            PixelFormat::Yuy2(packed) => (packed, false),
-        };
-        for (row, out) in dst.chunks_exact_mut(crop.width).enumerate() {
-            let start = (crop.y + row) * plane.row_stride + crop.x * plane.pixel_stride;
-            let samples = &plane.data[start..];
-            if bgra {
-                for (out, pixel) in out.iter_mut().zip(samples.chunks(plane.pixel_stride)) {
-                    *out = bgra_luma(pixel[0], pixel[1], pixel[2]);
+        let rows = dst.chunks_exact_mut(crop.width).zip(crop.y..);
+        match self.luma_source() {
+            LumaSource::Stored(luma) => {
+                for (out, y) in rows {
+                    copy_samples(out, luma.samples_from(crop.x, y), luma.pixel_stride);
                 }
-            } else if plane.pixel_stride == 1 {
-                out.copy_from_slice(&samples[..crop.width]);
-            } else {
-                for (out, &sample) in out
-                    .iter_mut()
-                    .zip(samples.iter().step_by(plane.pixel_stride))
-                {
-                    *out = sample;
+            }
+            LumaSource::DerivedFromBgra(bgra) => {
+                for (out, y) in rows {
+                    derive_bgra_luma(out, bgra.samples_from(crop.x, y), bgra.pixel_stride);
                 }
             }
         }
@@ -464,6 +484,22 @@ fn convert_yuv(
     }
 }
 
+fn copy_samples(out: &mut [u8], samples: &[u8], pixel_stride: usize) {
+    if pixel_stride == 1 {
+        out.copy_from_slice(&samples[..out.len()]);
+        return;
+    }
+    for (out, &sample) in out.iter_mut().zip(samples.iter().step_by(pixel_stride)) {
+        *out = sample;
+    }
+}
+
+fn derive_bgra_luma(out: &mut [u8], samples: &[u8], pixel_stride: usize) {
+    for (out, pixel) in out.iter_mut().zip(samples.chunks(pixel_stride)) {
+        *out = bgra_luma(pixel[0], pixel[1], pixel[2]);
+    }
+}
+
 fn bgra_luma(blue: u8, green: u8, red: u8) -> u8 {
     let weighted = 19_595 * u32::from(red) + 38_470 * u32::from(green) + 7_471 * u32::from(blue);
     ((weighted + 32_768) >> 16) as u8
@@ -489,8 +525,7 @@ fn invalid(message: String) -> CameraError {
 fn validate_plane(
     name: &str,
     plane: &Plane<'_>,
-    columns: usize,
-    rows: usize,
+    grid: Grid,
     sample_bytes: usize,
 ) -> Result<(), CameraError> {
     if plane.pixel_stride < sample_bytes {
@@ -499,19 +534,18 @@ fn validate_plane(
             plane.pixel_stride
         )));
     }
-    validate_extent(name, plane, columns, rows, plane.pixel_stride, sample_bytes)
+    validate_extent(name, plane, grid, plane.pixel_stride, sample_bytes)
 }
 
 fn validate_extent(
     name: &str,
     plane: &Plane<'_>,
-    columns: usize,
-    rows: usize,
+    grid: Grid,
     column_step: usize,
     sample_bytes: usize,
 ) -> Result<(), CameraError> {
     let overflow = || invalid(format!("{name} plane extent overflows usize"));
-    let row_extent = (columns - 1)
+    let row_extent = (grid.columns - 1)
         .checked_mul(column_step)
         .and_then(|bytes| bytes.checked_add(sample_bytes))
         .ok_or_else(overflow)?;
@@ -521,7 +555,7 @@ fn validate_extent(
             plane.row_stride
         )));
     }
-    let needed = (rows - 1)
+    let needed = (grid.rows - 1)
         .checked_mul(plane.row_stride)
         .and_then(|bytes| bytes.checked_add(row_extent))
         .ok_or_else(overflow)?;

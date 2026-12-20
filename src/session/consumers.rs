@@ -1,4 +1,5 @@
 use std::fmt;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -18,8 +19,8 @@ pub struct FrameConsumerOptions {
     /// arrive in whichever [`PixelFormatKind`] the backend delivers.
     pub pixel_format: Option<PixelFormatKind>,
     /// Lends this consumer every `decimation`-th frame the session lends, starting with the
-    /// first; `0` and `1` lend every frame.
-    pub decimation: u32,
+    /// first.
+    pub decimation: NonZeroU32,
 }
 
 impl Default for FrameConsumerOptions {
@@ -33,7 +34,7 @@ impl FrameConsumerOptions {
     pub const fn new() -> Self {
         Self {
             pixel_format: None,
-            decimation: 1,
+            decimation: NonZeroU32::MIN,
         }
     }
 
@@ -44,7 +45,7 @@ impl FrameConsumerOptions {
     }
 
     /// Lends this consumer every `decimation`-th frame the session lends.
-    pub const fn with_decimation(mut self, decimation: u32) -> Self {
+    pub const fn with_decimation(mut self, decimation: NonZeroU32) -> Self {
         self.decimation = decimation;
         self
     }
@@ -64,19 +65,25 @@ impl FrameConsumer {
             return;
         }
         let index = self.offered.fetch_add(1, Ordering::Relaxed);
-        if index.is_multiple_of(u64::from(self.options.decimation.max(1))) {
+        if index.is_multiple_of(u64::from(self.options.decimation.get())) {
             (self.callback)(frame);
         }
     }
 }
 
-#[derive(Default)]
 pub(crate) struct FrameConsumers {
     next_id: u64,
     entries: Arc<[Arc<FrameConsumer>]>,
 }
 
 impl FrameConsumers {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_id: 0,
+            entries: Arc::new([]),
+        }
+    }
+
     pub(crate) fn add(
         &mut self,
         options: FrameConsumerOptions,
@@ -122,7 +129,8 @@ impl FrameConsumers {
 /// Registration of a Frame Consumer on a [`crate::CameraSession`].
 ///
 /// Dropping this handle or calling [`FrameSubscription::unsubscribe`] stops lending frames to
-/// the consumer; a frame already being lent on the capture thread finishes its callback.
+/// the consumer. A lend already in progress on the capture thread can still invoke the consumer
+/// once while the handle drops on another thread.
 #[must_use = "dropping a FrameSubscription immediately unsubscribes the Frame Consumer"]
 pub struct FrameSubscription {
     session: Weak<SessionInner>,

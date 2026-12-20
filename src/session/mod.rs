@@ -18,13 +18,13 @@ pub use self::consumers::{FrameConsumerOptions, FrameSubscription};
 use self::lease::DeviceLease;
 use crate::backend::{
     BackendSessionEvent, BackendSubscription, CameraBackend, CaptureHandle, CaptureStartRequest,
-    FrameSink, SessionEventObserver, active_backend, is_surface_supported,
+    FrameSink, PreferredPixelFormat, SessionEventObserver, active_backend, is_surface_supported,
 };
 use crate::camera::CameraSubscription;
 use crate::channel::{EventChannel, StopFlag};
 use crate::error::{CameraError, CameraErrorKind};
 use crate::format::{CameraSessionConfig, ResolvedCaptureConfig, select_camera_format};
-use crate::frame::{Frame, PixelFormatKind};
+use crate::frame::Frame;
 use crate::types::{
     Authorization, CameraControlsEvent, CameraDevice, CameraErrorEvent, CameraFormat,
     CameraInterruptedEvent, CameraSessionEvent, CameraSessionState, CameraStateEvent, ExposureMode,
@@ -118,6 +118,7 @@ struct SessionData {
     controls: CameraControlsEvent,
     capture: Option<Arc<dyn CaptureHandle>>,
     capture_token: Option<u64>,
+    pausing_generation: Option<u64>,
     frame_consumers: FrameConsumers,
     lease: Option<DeviceLease>,
     device_subscription: Option<BackendSubscription>,
@@ -140,7 +141,8 @@ impl SessionData {
             controls: CameraControlsEvent::default(),
             capture: None,
             capture_token: None,
-            frame_consumers: FrameConsumers::default(),
+            pausing_generation: None,
+            frame_consumers: FrameConsumers::new(),
             lease: None,
             device_subscription: None,
             interruption: None,
@@ -168,25 +170,16 @@ impl SessionData {
         self.capture.take()
     }
 
-    fn set_capture(
-        &mut self,
-        capture: Arc<dyn CaptureHandle>,
-        capture_token: u64,
-        requested_pixel_format: Option<PixelFormatKind>,
-    ) {
+    fn set_capture(&mut self, capture: Arc<dyn CaptureHandle>, capture_token: u64) {
         self.bump_capture_epoch();
         self.capture_token = Some(capture_token);
         self.capture = Some(capture);
-        self.sync_pixel_format(requested_pixel_format);
     }
 
-    fn sync_pixel_format(&self, requested: Option<PixelFormatKind>) {
-        let preferred = self.frame_consumers.preferred_pixel_format();
-        if preferred != requested
-            && let Some(capture) = &self.capture
-        {
-            capture.request_pixel_format(preferred);
-        }
+    fn lends_frames_from(&self, capture_token: u64) -> bool {
+        self.state == CameraSessionState::Running
+            && self.capture_token == Some(capture_token)
+            && self.pausing_generation != Some(self.generation)
     }
 
     fn update_controls(
@@ -241,11 +234,24 @@ impl ReleasedHardware {
     }
 }
 
+struct PausingGuard<'a> {
+    inner: &'a SessionInner,
+    generation: u64,
+}
+
+impl Drop for PausingGuard<'_> {
+    fn drop(&mut self) {
+        let mut data = self.inner.lock_data();
+        if data.pausing_generation == Some(self.generation) {
+            data.pausing_generation = None;
+        }
+    }
+}
+
 struct OpenedCapture {
     handle: Arc<dyn CaptureHandle>,
     controls: CameraControlsEvent,
     capture_token: u64,
-    pixel_format: Option<PixelFormatKind>,
 }
 
 struct CloseTransition {
@@ -258,6 +264,7 @@ struct CloseTransition {
 
 pub(crate) struct SessionInner {
     session_id: u64,
+    preferred_pixel_format: Arc<PreferredPixelFormat>,
     data: Mutex<SessionData>,
 }
 
@@ -283,17 +290,15 @@ impl SessionInner {
 
     fn remove_frame_consumer(&self, id: u64) {
         let mut data = self.lock_data();
-        let requested = data.frame_consumers.preferred_pixel_format();
         data.frame_consumers.remove(id);
-        data.sync_pixel_format(requested);
+        self.preferred_pixel_format
+            .set(data.frame_consumers.preferred_pixel_format());
     }
 
     fn lend_frame(&self, capture_token: u64, frame: &Frame<'_>) -> bool {
         let consumers = {
             let data = self.lock_data();
-            if data.state != CameraSessionState::Running
-                || data.capture_token != Some(capture_token)
-            {
+            if !data.lends_frames_from(capture_token) {
                 return false;
             }
             data.frame_consumers.snapshot()
@@ -504,6 +509,7 @@ impl CameraSession {
         Self {
             inner: Arc::new(SessionInner {
                 session_id,
+                preferred_pixel_format: Arc::new(PreferredPixelFormat::new()),
                 data: Mutex::new(SessionData::new(config)),
             }),
         }
@@ -970,6 +976,9 @@ impl CameraSession {
                             "camera session has no active capture handle",
                         ));
                     };
+                    if paused {
+                        data.pausing_generation = Some(my_gen);
+                    }
                     (my_gen, capture)
                 }
                 state => {
@@ -981,6 +990,10 @@ impl CameraSession {
             }
         };
 
+        let _pausing = paused.then_some(PausingGuard {
+            inner: &self.inner,
+            generation: my_gen,
+        });
         if let Err(error) = capture.set_paused(paused).await {
             self.emit_error_if_current(my_gen, &error);
             return Err(error);
@@ -1396,7 +1409,8 @@ impl CameraSession {
 
     /// Registers a Frame Consumer that borrows every [`Frame`] the session lends.
     ///
-    /// The session lends frames only while [`CameraSessionState::Running`]. `consumer` runs
+    /// The session lends frames only while [`CameraSessionState::Running`] and stops as soon as
+    /// [`CameraSession::pause`] begins, before the backend confirms the pause. `consumer` runs
     /// synchronously on the platform capture thread with a `&Frame` borrowed from the capture
     /// buffer, which the backend reclaims when `consumer` returns; keep it short and copy only
     /// the pixels it needs. Dropping the returned [`FrameSubscription`] or calling
@@ -1419,9 +1433,10 @@ impl CameraSession {
         consumer: impl Fn(&Frame<'_>) + Send + Sync + 'static,
     ) -> FrameSubscription {
         let mut data = self.inner.lock_data();
-        let requested = data.frame_consumers.preferred_pixel_format();
         let consumer = data.frame_consumers.add(options, Box::new(consumer));
-        data.sync_pixel_format(requested);
+        self.inner
+            .preferred_pixel_format
+            .set(data.frame_consumers.preferred_pixel_format());
         drop(data);
         FrameSubscription::new(Arc::downgrade(&self.inner), consumer)
     }
@@ -1703,7 +1718,6 @@ impl CameraSession {
             handle: capture,
             controls: applied_controls,
             capture_token,
-            pixel_format,
         } = self
             .open_capture_for_generation(&backend, my_gen, &resolved, target_state, requested_stab)
             .await?;
@@ -1730,7 +1744,7 @@ impl CameraSession {
             data.state = target_state;
             let controls_event = data.update_controls(|controls| *controls = applied_controls);
             data.active = Some(resolved);
-            data.set_capture(capture, capture_token, pixel_format);
+            data.set_capture(capture, capture_token);
             data.interruption = None;
             (
                 CameraStateEvent::new(previous, target_state),
@@ -1821,11 +1835,6 @@ impl CameraSession {
         stabilization: StabilizationMode,
     ) -> Result<OpenedCapture, CameraError> {
         let capture_token = NEXT_CAPTURE_TOKEN.fetch_add(1, Ordering::Relaxed);
-        let pixel_format = self
-            .inner
-            .lock_data()
-            .frame_consumers
-            .preferred_pixel_format();
         let observer = self.make_backend_event_observer(BackendEventSource {
             generation: my_gen,
             capture_token,
@@ -1837,7 +1846,7 @@ impl CameraSession {
                     format: resolved.format,
                     fps: resolved.fps,
                     stabilization,
-                    pixel_format,
+                    pixel_format: self.inner.preferred_pixel_format.clone(),
                 },
                 observer,
                 self.make_frame_sink(capture_token),
@@ -1900,7 +1909,6 @@ impl CameraSession {
             handle: capture,
             controls: applied_controls,
             capture_token,
-            pixel_format,
         })
     }
 
@@ -1951,7 +1959,6 @@ impl CameraSession {
             handle: capture,
             controls: applied_controls,
             capture_token,
-            pixel_format,
         } = self
             .open_capture_for_generation(&backend, my_gen, &resolved, target_state, requested_stab)
             .await?;
@@ -1966,7 +1973,7 @@ impl CameraSession {
             data.config = next_config;
             let controls_event = data.update_controls(|controls| *controls = applied_controls);
             data.active = Some(resolved);
-            data.set_capture(capture, capture_token, pixel_format);
+            data.set_capture(capture, capture_token);
             (controls_event, data.snapshot_observers())
         };
 

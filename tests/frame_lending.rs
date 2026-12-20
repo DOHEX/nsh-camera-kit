@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,9 +8,9 @@ use std::thread::{self, ThreadId};
 use std::time::Duration;
 
 use nsh_camera_kit::{
-    Authorization, CameraSession, CameraSessionConfig, CameraSessionState, FakeCamera, Frame,
-    FrameConsumerOptions, FrameSubscription, InterruptionReason, PixelFormat, PixelFormatKind,
-    Plane,
+    Authorization, CameraError, CameraErrorKind, CameraSession, CameraSessionConfig,
+    CameraSessionState, FakeCamera, Frame, FrameConsumerOptions, FrameSubscription,
+    InterruptionReason, PixelFormat, PixelFormatKind, Plane,
 };
 use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
@@ -240,15 +241,10 @@ fn decimated_consumers_receive_every_nth_lent_frame() {
     let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
     let every_frame = Inbox::default();
     let every_third = Inbox::default();
-    let zero_decimation = Inbox::default();
     let _every = session.on_frame(recording_consumer(&every_frame));
     let _third = session.on_frame_with(
-        FrameConsumerOptions::new().with_decimation(3),
+        FrameConsumerOptions::new().with_decimation(NonZeroU32::new(3).unwrap()),
         recording_consumer(&every_third),
-    );
-    let _zero = session.on_frame_with(
-        FrameConsumerOptions::new().with_decimation(0),
-        recording_consumer(&zero_decimation),
     );
     let buffers = Nv12Buffers::new(3);
     let push = |timestamp_ms| fake.push_frame("fake-back", &buffers.frame(timestamp_ms));
@@ -266,7 +262,6 @@ fn decimated_consumers_receive_every_nth_lent_frame() {
     }
 
     assert_eq!(timestamps(&every_frame), vec![1, 2, 3, 4, 7, 8, 9]);
-    assert_eq!(timestamps(&zero_decimation), vec![1, 2, 3, 4, 7, 8, 9]);
     assert_eq!(timestamps(&every_third), vec![1, 4, 9]);
 }
 
@@ -329,6 +324,70 @@ fn a_preference_registered_while_capture_is_opening_reaches_the_new_capture() {
 }
 
 static BACKGROUND_LENT: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+#[test]
+fn pausing_stops_lending_before_the_backend_confirms_and_a_failed_pause_lends_again() {
+    let fake = granted_fake();
+    let _guard = fake.enter();
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let inbox = Inbox::default();
+    let _subscription = session.on_frame(recording_consumer(&inbox));
+    let buffers = Nv12Buffers::new(60);
+    let push = |timestamp_ms| fake.push_frame("fake-back", &buffers.frame(timestamp_ms));
+    let mut cx = Context::from_waker(Waker::noop());
+    block_on_ready(session.start()).unwrap();
+    fake.set_defer_pause_changes(true);
+
+    let mut failing_pause = Box::pin(session.pause());
+    assert!(failing_pause.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(fake.pending_pause_change_count(), 1);
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(push(1), 0);
+    assert!(
+        fake.complete_next_pause_change(Err(CameraError::new(CameraErrorKind::Io, "pause failed")))
+    );
+    assert!(matches!(
+        failing_pause.as_mut().poll(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(push(2), 1);
+
+    let mut pause = Box::pin(session.pause());
+    assert!(pause.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(push(3), 0);
+    assert!(fake.complete_next_pause_change(Ok(())));
+    assert!(matches!(pause.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert!(fake.active_captures()[0].paused);
+    assert_eq!(push(4), 0);
+
+    let mut resume = Box::pin(session.resume());
+    assert!(resume.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(push(5), 0);
+    assert!(fake.complete_next_pause_change(Ok(())));
+    assert!(matches!(resume.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    assert!(!fake.active_captures()[0].paused);
+    assert_eq!(push(6), 1);
+
+    let mut superseded_pause = Box::pin(session.pause());
+    assert!(superseded_pause.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(push(7), 0);
+    fake.set_defer_pause_changes(false);
+    block_on_ready(session.stop()).unwrap();
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(push(8), 1);
+    assert!(fake.complete_next_pause_change(Ok(())));
+    assert!(matches!(
+        superseded_pause.as_mut().poll(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert!(!fake.active_captures()[0].paused);
+    assert_eq!(push(9), 1);
+
+    assert_eq!(timestamps(&inbox), vec![2, 6, 8, 9]);
+}
 
 #[component]
 fn BackgroundLendingProbe() -> impl IntoElement {
