@@ -103,8 +103,6 @@ jobs:
           nsh package --target android --abi x86_64
           ../../android/check-apk-manifest.sh ".nsh/out/Camera Kit Android Spike.apk"
       - uses: reactivecircus/android-emulator-runner@v2
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         with:
           api-level: 34
           arch: x86_64

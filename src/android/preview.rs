@@ -103,8 +103,8 @@ impl PreviewView {
 }
 
 pub(crate) struct PreviewSurface {
-    window: Option<Owned<sys::ANativeWindow>>,
-    surface: GlobalRef,
+    window: Owned<sys::ANativeWindow>,
+    _surface: JavaSurface,
 }
 
 impl PreviewSurface {
@@ -115,44 +115,46 @@ impl PreviewSurface {
             "(II)V",
             &[JValue::Int(size.width), JValue::Int(size.height)],
         )?;
-        let surface = env.new_object(
+        let local = env.new_object(
             "android/view/Surface",
             "(Landroid/graphics/SurfaceTexture;)V",
             &[JValue::Object(texture.as_obj())],
         )?;
-        // SAFETY: `env` is attached to this thread and `surface` is a live local reference
+        let surface = JavaSurface::new(env.new_global_ref(&local)?);
+        // SAFETY: `env` is attached to this thread and `local` is a live local reference
         // to an `android.view.Surface`; the window it returns carries its own reference.
-        let window = unsafe {
-            sys::ANativeWindow_fromSurface(env.get_raw().cast(), surface.as_raw().cast())
-        };
-        let surface = env.new_global_ref(surface)?;
-        Handle::Surface.opened();
+        let window =
+            unsafe { sys::ANativeWindow_fromSurface(env.get_raw().cast(), local.as_raw().cast()) };
         // SAFETY: a window `ANativeWindow_fromSurface` acquired, released once by
         // `ANativeWindow_release`.
-        let window = unsafe { Owned::new(window, sys::ANativeWindow_release, Handle::Window) };
-        let preview = Self { window, surface };
-        if preview.window.is_none() {
-            return Err(nsh::jni::errors::Error::NullPtr(
+        let window = unsafe { Owned::new(window, sys::ANativeWindow_release, Handle::Window) }
+            .ok_or(nsh::jni::errors::Error::NullPtr(
                 "ANativeWindow_fromSurface",
-            ));
-        }
-        Ok(preview)
+            ))?;
+        Ok(Self {
+            window,
+            _surface: surface,
+        })
     }
 
     pub(crate) fn window(&self) -> *mut sys::ANativeWindow {
-        self.window
-            .as_ref()
-            .map_or(std::ptr::null_mut(), Owned::as_ptr)
+        self.window.as_ptr()
     }
 }
 
-impl Drop for PreviewSurface {
+struct JavaSurface(GlobalRef);
+
+impl JavaSurface {
+    fn new(surface: GlobalRef) -> Self {
+        Handle::Surface.opened();
+        Self(surface)
+    }
+}
+
+impl Drop for JavaSurface {
     fn drop(&mut self) {
-        drop(self.window.take());
-        let released = nsh::with_env(|env| {
-            env.call_method(&self.surface, "release", "()V", &[])
-                .map(drop)
-        });
+        let released =
+            nsh::with_env(|env| env.call_method(&self.0, "release", "()V", &[]).map(drop));
         if let Err(error) = released {
             log::warn!("nsh-camera-kit: the preview Surface was not released: {error}");
         }

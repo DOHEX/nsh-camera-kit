@@ -45,7 +45,7 @@ pub(crate) struct PlaneLayout {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct YuvFrame {
+pub(crate) struct FrameSummary {
     pub(crate) size: Size,
     pub(crate) timestamp_ns: i64,
     pub(crate) planes: [PlaneLayout; 3],
@@ -55,18 +55,18 @@ pub(crate) struct YuvFrame {
 
 #[derive(Debug, Clone)]
 pub(crate) enum CaptureEvent {
-    Frame(YuvFrame),
+    Frame(FrameSummary),
     InvalidFrame(String),
     Failed(CameraError),
 }
 
 pub(crate) type CaptureObserver = Box<dyn Fn(CaptureEvent) + Send + Sync>;
 
-pub(crate) struct CameraManager {
+pub(crate) struct NdkCameras {
     manager: Owned<sys::ACameraManager>,
 }
 
-impl CameraManager {
+impl NdkCameras {
     pub(crate) fn new() -> Result<Self, CameraError> {
         // SAFETY: `ACameraManager_create` returns an owned manager or null, and
         // `ACameraManager_delete` frees it.
@@ -244,8 +244,8 @@ pub(crate) struct Capture {
     _preview_output: Owned<sys::ACaptureSessionOutput>,
     _reader_output: Owned<sys::ACaptureSessionOutput>,
     reader: Owned<sys::AImageReader>,
-    _manager: CameraManager,
-    _registrations: Box<Registrations>,
+    _cameras: NdkCameras,
+    registrations: Option<Box<Registrations>>,
     context: Arc<CallbackContext>,
 }
 
@@ -263,7 +263,7 @@ unsafe impl Sync for Registrations {}
 
 impl Capture {
     pub(crate) fn start(
-        manager: CameraManager,
+        cameras: NdkCameras,
         choice: &CameraChoice,
         preview_window: *mut sys::ANativeWindow,
         observer: CaptureObserver,
@@ -330,7 +330,7 @@ impl Capture {
         status(
             unsafe {
                 sys::ACameraManager_openCamera(
-                    manager.manager.as_ptr(),
+                    cameras.manager.as_ptr(),
                     choice.id.as_ptr(),
                     &mut registrations.device,
                     &mut device,
@@ -423,8 +423,8 @@ impl Capture {
             _preview_output: preview_output,
             _reader_output: reader_output,
             reader,
-            _manager: manager,
-            _registrations: registrations,
+            _cameras: cameras,
+            registrations: Some(registrations),
             context,
         };
         capture.repeat()?;
@@ -454,17 +454,28 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        if let Some(session) = self.session.take() {
-            // SAFETY: the session is live until `session` drops right after.
-            unsafe { sys::ACameraCaptureSession_stopRepeating(session.as_ptr()) };
-            drop(session);
-            if !self.context.wait_closed() {
-                log::warn!("nsh-camera-kit: the capture session did not report onClosed in time");
-            }
-        }
-        // SAFETY: the reader is live; a null listener unregisters the callback before the
-        // reader and its registrations are released.
+        // SAFETY: the reader is live; a null listener unregisters the image callback.
         unsafe { sys::AImageReader_setImageListener(self.reader.as_ptr(), ptr::null_mut()) };
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        // SAFETY: the session is live until it is closed below.
+        unsafe { sys::ACameraCaptureSession_stopRepeating(session.as_ptr()) };
+        let session = session.into_raw();
+        // SAFETY: `into_raw` handed over the only owner of the live session.
+        unsafe { sys::ACameraCaptureSession_close(session) };
+        if self.context.wait_closed() {
+            Handle::Session.closed();
+            return;
+        }
+        log::error!(
+            "nsh-camera-kit: the capture session did not report onClosed in time; its callback \
+             registrations stay allocated"
+        );
+        if let Some(registrations) = self.registrations.take() {
+            Box::leak(registrations);
+        }
+        std::mem::forget(Arc::clone(&self.context));
     }
 }
 
@@ -536,7 +547,7 @@ unsafe extern "C" fn image_available(context: *mut c_void, reader: *mut sys::AIm
         let Some(image) = (unsafe { Owned::new(image, sys::AImage_delete, Handle::Image) }) else {
             return;
         };
-        let event = match inspect(&image) {
+        let event = match summarize(&image) {
             Ok(frame) => CaptureEvent::Frame(frame),
             Err(reason) => CaptureEvent::InvalidFrame(reason),
         };
@@ -583,7 +594,7 @@ unsafe extern "C" fn session_closed(
     let _ = catch_unwind(AssertUnwindSafe(|| context.mark_closed()));
 }
 
-fn inspect(image: &Owned<sys::AImage>) -> Result<YuvFrame, String> {
+fn summarize(image: &Owned<sys::AImage>) -> Result<FrameSummary, String> {
     let image = image.as_ptr().cast_const();
     let read = |what: &str, get: &dyn Fn(*mut i32) -> sys::media_status_t| {
         let mut value = 0;
@@ -593,7 +604,7 @@ fn inspect(image: &Owned<sys::AImage>) -> Result<YuvFrame, String> {
             Err(format!("AImage_get{what} failed"))
         }
     };
-    // SAFETY: the image is live for the whole inspection and each getter writes one integer.
+    // SAFETY: the image is live for the whole summary and each getter writes one integer.
     let format = read("Format", &|out| unsafe {
         sys::AImage_getFormat(image, out)
     })?;
@@ -642,14 +653,14 @@ fn inspect(image: &Owned<sys::AImage>) -> Result<YuvFrame, String> {
         plane.length = length;
         if index == 0 {
             // SAFETY: the plane's `length` bytes stay valid until the image is deleted,
-            // which happens after this inspection returns.
+            // which happens after this summary returns.
             luma = unsafe { std::slice::from_raw_parts(data, length as usize) };
         }
     }
     let size = Size { width, height };
     validate_layout(size, &planes)?;
     let (luma_min, luma_max) = luma_range(luma, size, planes[0].row_stride);
-    Ok(YuvFrame {
+    Ok(FrameSummary {
         size,
         timestamp_ns,
         planes,

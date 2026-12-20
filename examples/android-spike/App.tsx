@@ -82,9 +82,14 @@ function App() {
         {`frames:preview=${report()?.previewFrames ?? 0} yuv=${report()?.yuvFrames ?? 0} camera=${report()?.camera?.id ?? "none"} level=${report()?.camera?.hardwareLevel ?? "none"}`}
       </Text>
       <Text testID="strides" class="text-xs">{strides(report())}</Text>
-      <Button testID="stop-btn" class="rounded-(--radius) bg-primary px-3 py-2" onPress={() => running.set(false)}>
-        <Text class="text-sm text-primary-foreground">Stop</Text>
-      </Button>
+      <View class="flex-row gap-2">
+        <Button testID="start-btn" class="rounded-(--radius) bg-primary px-3 py-2" onPress={() => running.set(true)}>
+          <Text class="text-sm text-primary-foreground">Start</Text>
+        </Button>
+        <Button testID="stop-btn" class="rounded-(--radius) bg-primary px-3 py-2" onPress={() => running.set(false)}>
+          <Text class="text-sm text-primary-foreground">Stop</Text>
+        </Button>
+      </View>
     </View>
   );
 }

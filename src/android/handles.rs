@@ -1,3 +1,4 @@
+use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -101,6 +102,10 @@ impl<T> Owned<T> {
 
     pub(crate) fn as_ptr(&self) -> *mut T {
         self.ptr.as_ptr()
+    }
+
+    pub(crate) fn into_raw(self) -> *mut T {
+        ManuallyDrop::new(self).ptr.as_ptr()
     }
 }
 

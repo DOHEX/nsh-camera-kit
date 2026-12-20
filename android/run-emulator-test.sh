@@ -6,6 +6,12 @@ here=$(cd "$(dirname "$0")" && pwd)
 app="$here/../examples/android-spike"
 
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}
+[ -n "$ANDROID_NDK_HOME" ] || {
+    echo "error: set ANDROID_NDK_HOME" >&2
+    exit 1
+}
+export ANDROID_NDK_HOME
 adb="$sdk/platform-tools/adb"
 [ -x "$adb" ] || adb=$(command -v adb)
 

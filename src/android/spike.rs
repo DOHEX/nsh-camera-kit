@@ -8,7 +8,7 @@ use nsh::{ComponentContext, Components, NativeComponent};
 use nsh_core::JsonValue;
 use serde_json::json;
 
-use super::capture::{CameraChoice, CameraManager, Capture, CaptureEvent, YuvFrame};
+use super::capture::{CameraChoice, Capture, CaptureEvent, FrameSummary, NdkCameras};
 use super::handles;
 use super::preview::{PreviewSurface, PreviewView, TextureEvent};
 use crate::error::{CameraError, CameraErrorKind};
@@ -59,7 +59,7 @@ struct Stats {
     yuv_frames: u64,
     invalid_frames: u64,
     luma_varied: bool,
-    last_frame: Option<YuvFrame>,
+    last_frame: Option<FrameSummary>,
     last_invalid: Option<String>,
     camera: Option<CameraChoice>,
     error: Option<CameraError>,
@@ -172,7 +172,7 @@ impl Reporter {
     }
 }
 
-fn frame_json(frame: &YuvFrame) -> JsonValue {
+fn frame_json(frame: &FrameSummary) -> JsonValue {
     let planes: Vec<JsonValue> = frame
         .planes
         .iter()
@@ -297,9 +297,13 @@ fn authorized() -> Result<(), CameraError> {
             CameraErrorKind::Denied,
             "the user denied the camera permission",
         )),
-        _ => Err(CameraError::new(
+        Permission::Default => Err(CameraError::new(
             CameraErrorKind::NotDetermined,
             "the camera permission has not been requested",
+        )),
+        other => Err(CameraError::new(
+            CameraErrorKind::Io,
+            format!("the camera permission is in an unknown state: {other:?}"),
         )),
     }
 }
@@ -309,8 +313,8 @@ fn open(
     texture: &GlobalRef,
     reporter: Arc<Reporter>,
 ) -> Result<(Pipeline, CameraChoice), CameraError> {
-    let manager = CameraManager::new()?;
-    let camera = manager.choose_back_camera()?;
+    let cameras = NdkCameras::new()?;
+    let camera = cameras.choose_back_camera()?;
     let preview = PreviewSurface::new(env, texture, camera.size).map_err(|error| {
         CameraError::new(
             CameraErrorKind::Io,
@@ -318,7 +322,7 @@ fn open(
         )
     })?;
     let capture = Capture::start(
-        manager,
+        cameras,
         &camera,
         preview.window(),
         Box::new(move |event| reporter.captured(event)),
