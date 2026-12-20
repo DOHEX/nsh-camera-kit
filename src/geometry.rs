@@ -173,7 +173,7 @@ impl ViewfinderGeometry {
         upright_dimensions(self.frame_width, self.frame_height, self.rotation)
     }
 
-    /// Reports whether `point` lies inside the displayed camera picture (`content_rect`).
+    /// Reports whether `point` lies within both the `CameraView` bounds and the displayed camera picture (`content_rect`).
     pub fn contains_view_point(&self, point: ViewPoint) -> bool {
         let Some(rect) = self.valid_content_rect() else {
             return false;
@@ -181,7 +181,11 @@ impl ViewfinderGeometry {
         if !point.x.is_finite() || !point.y.is_finite() {
             return false;
         }
-        point.x >= rect.x
+        point.x >= 0.0
+            && point.x <= self.view_width
+            && point.y >= 0.0
+            && point.y <= self.view_height
+            && point.x >= rect.x
             && point.x <= rect.x + rect.width
             && point.y >= rect.y
             && point.y <= rect.y + rect.height

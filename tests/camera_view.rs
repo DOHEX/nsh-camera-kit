@@ -427,7 +427,7 @@ fn mounting_unmounting_and_overlapping_camera_views_hand_off_without_restarting_
     let y = vec![128_u8; 4];
     let u = vec![128_u8; 1];
     let v = vec![128_u8; 1];
-    let sample = Frame::new(
+    let frame = Frame::new(
         2,
         2,
         PixelFormat::Yuv420 {
@@ -437,7 +437,7 @@ fn mounting_unmounting_and_overlapping_camera_views_hand_off_without_restarting_
         },
     )
     .unwrap();
-    assert_eq!(fake.push_frame("fake-back", &sample), 1);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
     assert_eq!(frame_count.load(Ordering::Relaxed), 1);
 
     let passed = session.clone();
@@ -497,7 +497,7 @@ fn mounting_unmounting_and_overlapping_camera_views_hand_off_without_restarting_
     assert!(fake.attached_previews().is_empty());
     assert_eq!(session.state(), CameraSessionState::Running);
     assert_eq!(fake.capture_start_count(), 1);
-    assert_eq!(fake.push_frame("fake-back", &sample), 1);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
     assert_eq!(frame_count.load(Ordering::Relaxed), 2);
     Ok(())
 }

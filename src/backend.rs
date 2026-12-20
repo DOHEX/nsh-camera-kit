@@ -1,5 +1,6 @@
 use std::future::{Future, ready};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use nsh_core::platform::{Idiom, Os};
@@ -18,9 +19,24 @@ pub(crate) type DevicesObserver = Arc<dyn Fn(Vec<CameraDevice>) + Send + Sync>;
 pub(crate) type SessionEventObserver = Arc<dyn Fn(BackendSessionEvent) + Send + Sync>;
 pub(crate) type FrameSink = Arc<dyn Fn(&Frame<'_>) -> bool + Send + Sync>;
 
+static NEXT_PREVIEW_VIEW_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PreviewViewId(u64);
+
+impl PreviewViewId {
+    pub(crate) fn next() -> Self {
+        Self(NEXT_PREVIEW_VIEW_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(crate) const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PreviewAttachment {
-    pub(crate) view_id: u64,
+    pub(crate) view_id: PreviewViewId,
     pub(crate) fit: CameraViewFit,
     pub(crate) mirror: CameraViewMirror,
 }
@@ -63,7 +79,7 @@ impl AttachedPreviews {
         false
     }
 
-    pub(crate) fn detach(&self, view_id: u64) -> bool {
+    pub(crate) fn detach(&self, view_id: PreviewViewId) -> bool {
         let mut previews = self
             .previews
             .lock()

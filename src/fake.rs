@@ -838,7 +838,7 @@ impl FakeCamera {
             let active_id = list.last().map(|entry| entry.view_id);
             for entry in list {
                 attached.push(FakeAttachedPreview {
-                    view_id: entry.view_id,
+                    view_id: entry.view_id.as_u64(),
                     device_id: device_id.clone(),
                     fit: entry.fit,
                     mirrored: entry.mirror.resolve(facing),

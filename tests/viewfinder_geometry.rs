@@ -130,6 +130,10 @@ fn cover_portrait_view_with_clockwise90_frame_and_mirroring_matches_worked_examp
     let top_left_frame = unmirrored.view_to_frame(ViewPoint::new(0.0, 0.0)).unwrap();
     assert!(approx_eq(top_left_frame.x, 0.0, EPS));
     assert!(approx_eq(top_left_frame.y, 1020.0, EPS));
+    assert!(unmirrored.contains_view_point(ViewPoint::new(0.0, 0.0)));
+    assert!(unmirrored.contains_view_point(ViewPoint::new(300.0, 600.0)));
+    assert!(!unmirrored.contains_view_point(ViewPoint::new(-5.0, 100.0)));
+    assert!(!unmirrored.contains_view_point(ViewPoint::new(305.0, 100.0)));
 
     let mirrored = ViewfinderGeometry::new(
         300.0,
@@ -302,6 +306,8 @@ proptest! {
             CameraViewFit::Cover => {
                 prop_assert!(rect.width + EPS >= view_width);
                 prop_assert!(rect.height + EPS >= view_height);
+                prop_assert!(geo.contains_view_point(view_pt));
+                prop_assert!(!geo.contains_view_point(ViewPoint::new(-1.0, view_height * 0.5)));
                 prop_assert!(norm_from_view.x >= -EPS && norm_from_view.x <= 1.0 + EPS);
                 prop_assert!(norm_from_view.y >= -EPS && norm_from_view.y <= 1.0 + EPS);
                 prop_assert!(frame_from_view.x >= -1e-3 && frame_from_view.x <= f64::from(frame_width) + 1e-3);
@@ -310,6 +316,10 @@ proptest! {
             CameraViewFit::Contain => {
                 prop_assert!(rect.width <= view_width + EPS);
                 prop_assert!(rect.height <= view_height + EPS);
+                prop_assert!(geo.contains_view_point(ViewPoint::new(
+                    rect.x + rect.width * 0.5,
+                    rect.y + rect.height * 0.5,
+                )));
                 prop_assert!(view_from_norm.x >= -EPS && view_from_norm.x <= view_width + EPS);
                 prop_assert!(view_from_norm.y >= -EPS && view_from_norm.y <= view_height + EPS);
             }

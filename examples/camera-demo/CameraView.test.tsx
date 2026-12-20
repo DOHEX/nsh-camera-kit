@@ -71,6 +71,11 @@ test("CameraView attaches to CameraSession, updates ViewfinderGeometry, and keep
     "text:geo:300x600|1280x720|clockwise90|contain|true|0.00,33.33,300.00,533.33;main:8;overlay:0",
   );
 
+  await app.press("id:toggle-defaults-btn");
+  await app.waitFor(
+    "text:defaults:400x300|1280x720|clockwise90|cover|true|0.00,-205.56,400.00,711.11",
+  );
+
   await app.press("id:overlay-shutter");
   await app.waitFor("text:state:running;action:switch-front:ok;taps:2");
 });

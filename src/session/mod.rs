@@ -18,8 +18,8 @@ pub use self::consumers::{FrameConsumerOptions, FrameSubscription};
 use self::lease::DeviceLease;
 use crate::backend::{
     AttachedPreviews, BackendSessionEvent, BackendSubscription, CameraBackend, CaptureHandle,
-    CaptureStartRequest, FrameSink, PreferredPixelFormat, PreviewAttachment, SessionEventObserver,
-    active_backend, is_surface_supported,
+    CaptureStartRequest, FrameSink, PreferredPixelFormat, PreviewAttachment, PreviewViewId,
+    SessionEventObserver, active_backend, is_surface_supported,
 };
 use crate::camera::CameraSubscription;
 use crate::channel::{EventChannel, StopFlag};
@@ -42,6 +42,19 @@ pub(crate) struct PreviewSnapshot {
     pub(crate) facing: Option<CameraFacing>,
     pub(crate) format: Option<CameraFormat>,
     pub(crate) rotation: Rotation,
+}
+
+struct PreviewNotification {
+    snapshot: PreviewSnapshot,
+    observers: Vec<PreviewObserver>,
+}
+
+impl PreviewNotification {
+    fn emit(self) {
+        for observer in self.observers {
+            observer(self.snapshot);
+        }
+    }
 }
 
 thread_local! {
@@ -185,7 +198,7 @@ impl SessionData {
         }
     }
 
-    fn take_preview_notification(&mut self) -> Option<(PreviewSnapshot, Vec<PreviewObserver>)> {
+    fn take_preview_notification(&mut self) -> Option<PreviewNotification> {
         let next = self.current_preview_snapshot();
         if next == self.last_preview_snapshot {
             return None;
@@ -196,7 +209,10 @@ impl SessionData {
             .iter()
             .map(|(_, observer)| observer.clone())
             .collect();
-        Some((next, observers))
+        Some(PreviewNotification {
+            snapshot: next,
+            observers,
+        })
     }
 
     fn bump_capture_epoch(&mut self) {
@@ -298,7 +314,7 @@ struct OpenedCapture {
 struct CloseTransition {
     state_event: CameraStateEvent,
     controls_reset: Option<CameraControlsEvent>,
-    preview: Option<(PreviewSnapshot, Vec<PreviewObserver>)>,
+    preview: Option<PreviewNotification>,
     released: ReleasedHardware,
     watcher: Option<Arc<StopFlag>>,
     observers: Vec<SessionObserver>,
@@ -331,12 +347,13 @@ impl SessionInner {
         data.observers.retain(|(entry_id, _)| *entry_id != id);
     }
 
-    fn add_preview_observer(&self, observer: PreviewObserver) -> u64 {
+    fn add_preview_observer(&self, observer: PreviewObserver) -> (u64, PreviewSnapshot) {
         let mut data = self.lock_data();
         let id = data.next_preview_observer_id;
         data.next_preview_observer_id = id.wrapping_add(1);
         data.preview_observers.push((id, observer));
-        id
+        let snapshot = data.current_preview_snapshot();
+        (id, snapshot)
     }
 
     fn remove_preview_observer(&self, id: u64) {
@@ -430,11 +447,9 @@ fn emit_to(observers: &[SessionObserver], event: CameraSessionEvent) {
     }
 }
 
-fn emit_preview(notification: Option<(PreviewSnapshot, Vec<PreviewObserver>)>) {
-    if let Some((snapshot, observers)) = notification {
-        for observer in observers {
-            observer(snapshot);
-        }
+fn emit_preview(notification: Option<PreviewNotification>) {
+    if let Some(notification) = notification {
+        notification.emit();
     }
 }
 
@@ -589,26 +604,30 @@ impl CameraSession {
         self.inner.session_id
     }
 
-    pub(crate) fn preview_snapshot(&self) -> PreviewSnapshot {
-        self.inner.lock_data().current_preview_snapshot()
-    }
-
-    pub(crate) fn register_preview_observer(
+    pub(crate) fn subscribe_preview(
         &self,
         observer: PreviewObserver,
-    ) -> Box<dyn FnOnce() + Send> {
-        let observer_id = self.inner.add_preview_observer(observer);
+    ) -> (PreviewSnapshot, BackendSubscription) {
+        let (observer_id, snapshot) = self.inner.add_preview_observer(observer);
         let weak = Arc::downgrade(&self.inner);
-        Box::new(move || {
+        let subscription = BackendSubscription::new(move || {
             if let Some(inner) = weak.upgrade() {
                 inner.remove_preview_observer(observer_id);
             }
-        })
+        });
+        (snapshot, subscription)
+    }
+
+    fn notify_previews_changed(&self) {
+        let capture = self.inner.lock_data().capture.clone();
+        if let Some(capture) = capture {
+            capture.on_previews_changed();
+        }
     }
 
     pub(crate) fn attach_preview(
         &self,
-        view_id: u64,
+        view_id: PreviewViewId,
         fit: CameraViewFit,
         mirror: CameraViewMirror,
     ) {
@@ -617,15 +636,12 @@ impl CameraSession {
             fit,
             mirror,
         });
-        let capture = self.inner.lock_data().capture.clone();
-        if let Some(capture) = capture {
-            capture.on_previews_changed();
-        }
+        self.notify_previews_changed();
     }
 
     pub(crate) fn update_preview(
         &self,
-        view_id: u64,
+        view_id: PreviewViewId,
         fit: CameraViewFit,
         mirror: CameraViewMirror,
     ) {
@@ -636,20 +652,14 @@ impl CameraSession {
         }) {
             return;
         }
-        let capture = self.inner.lock_data().capture.clone();
-        if let Some(capture) = capture {
-            capture.on_previews_changed();
-        }
+        self.notify_previews_changed();
     }
 
-    pub(crate) fn detach_preview(&self, view_id: u64) {
+    pub(crate) fn detach_preview(&self, view_id: PreviewViewId) {
         if !self.inner.attached_previews.detach(view_id) {
             return;
         }
-        let capture = self.inner.lock_data().capture.clone();
-        if let Some(capture) = capture {
-            capture.on_previews_changed();
-        }
+        self.notify_previews_changed();
     }
 
     pub(crate) fn downgrade_inner(&self) -> Weak<SessionInner> {
@@ -976,7 +986,7 @@ impl CameraSession {
             previous: CameraSessionState,
             released: ReleasedHardware,
             controls_reset: Option<CameraControlsEvent>,
-            preview: Option<(PreviewSnapshot, Vec<PreviewObserver>)>,
+            preview: Option<PreviewNotification>,
             observers: Vec<SessionObserver>,
         }
 
@@ -1881,7 +1891,7 @@ impl CameraSession {
             );
         }
 
-        let (transition, controls_event, preview, observers) = {
+        let (transition, controls_event, preview, installed_capture, observers) = {
             let mut data = self.inner.lock_data();
             if data.generation != my_gen || data.state == CameraSessionState::Closed {
                 drop(data);
@@ -1893,6 +1903,7 @@ impl CameraSession {
             let controls_event = data.update_controls(|controls| *controls = applied_controls);
             data.active = Some(resolved);
             data.preview_rotation = capture.preview_rotation();
+            let installed = capture.clone();
             data.set_capture(capture, capture_token);
             data.interruption = None;
             let preview = data.take_preview_notification();
@@ -1900,10 +1911,12 @@ impl CameraSession {
                 CameraStateEvent::new(previous, target_state),
                 controls_event,
                 preview,
+                installed,
                 data.snapshot_observers(),
             )
         };
 
+        installed_capture.on_previews_changed();
         emit_preview(preview);
         emit_to(&observers, CameraSessionEvent::State(transition));
         if let Some(reason) = ended_interruption {
@@ -2127,7 +2140,7 @@ impl CameraSession {
             .open_capture_for_generation(&backend, my_gen, &resolved, target_state, requested_stab)
             .await?;
 
-        let (controls_event, preview, observers) = {
+        let (controls_event, preview, installed_capture, observers) = {
             let mut data = self.inner.lock_data();
             if data.generation != my_gen || data.state == CameraSessionState::Closed {
                 drop(data);
@@ -2138,11 +2151,18 @@ impl CameraSession {
             let controls_event = data.update_controls(|controls| *controls = applied_controls);
             data.active = Some(resolved);
             data.preview_rotation = capture.preview_rotation();
+            let installed = capture.clone();
             data.set_capture(capture, capture_token);
             let preview = data.take_preview_notification();
-            (controls_event, preview, data.snapshot_observers())
+            (
+                controls_event,
+                preview,
+                installed,
+                data.snapshot_observers(),
+            )
         };
 
+        installed_capture.on_previews_changed();
         emit_preview(preview);
         emit_controls_if_some(&observers, controls_event);
 
@@ -2236,14 +2256,14 @@ fn handle_hotplug_update(weak: &Weak<SessionInner>, watched_id: &str, devices: &
         None,
         Updated {
             controls: Option<CameraControlsEvent>,
-            preview: Option<(PreviewSnapshot, Vec<PreviewObserver>)>,
+            preview: Option<PreviewNotification>,
             observers: Vec<SessionObserver>,
         },
         Disconnected {
             previous: CameraSessionState,
             released: ReleasedHardware,
             controls_reset: Option<CameraControlsEvent>,
-            preview: Option<(PreviewSnapshot, Vec<PreviewObserver>)>,
+            preview: Option<PreviewNotification>,
             observers: Vec<SessionObserver>,
         },
     }

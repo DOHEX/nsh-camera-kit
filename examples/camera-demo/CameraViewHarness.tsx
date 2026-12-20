@@ -32,12 +32,14 @@ function CameraViewHarness() {
   });
 
   const sessionState = signal<CameraSessionState>(session.state);
-  const fit = signal<CameraViewFit>("cover");
-  const mirrored = signal<CameraViewMirror>("auto");
+  const fit = signal<CameraViewFit | undefined>(undefined);
+  const mirrored = signal<CameraViewMirror | undefined>(undefined);
   const tall = signal<boolean>(false);
   const showMain = signal<boolean>(true);
   const showOverlayView = signal<boolean>(false);
+  const showDefaultsView = signal<boolean>(false);
   const mainGeo = signal<ViewfinderGeometry | null>(null);
+  const defaultsGeo = signal<ViewfinderGeometry | null>(null);
   const mainGeoCount = signal<number>(0);
   const overlayGeoCount = signal<number>(0);
   const shutterTaps = signal<number>(0);
@@ -66,6 +68,9 @@ function CameraViewHarness() {
       </Text>
       <Text testID="geometry" class="text-xs text-foreground">
         {`geo:${formatGeometry(mainGeo())};main:${mainGeoCount()};overlay:${overlayGeoCount()}`}
+      </Text>
+      <Text testID="defaults-geometry" class="text-xs text-foreground">
+        {`defaults:${formatGeometry(defaultsGeo())}`}
       </Text>
 
       <If when={showMain()}>
@@ -102,6 +107,18 @@ function CameraViewHarness() {
           }}
         >
           <Text>FullscreenOverlay</Text>
+        </CameraView>
+      </If>
+
+      <If when={showDefaultsView()}>
+        <CameraView
+          session={session}
+          class="h-[300px] w-[400px]"
+          onGeometryChange={(geometry) => {
+            defaultsGeo.set(geometry);
+          }}
+        >
+          <Text>DefaultsOverlay</Text>
         </CameraView>
       </If>
 
@@ -154,6 +171,9 @@ function CameraViewHarness() {
         </Button>
         <Button testID="toggle-overlay-btn" onPress={() => showOverlayView.update((v) => !v)}>
           <Text>Toggle Overlay</Text>
+        </Button>
+        <Button testID="toggle-defaults-btn" onPress={() => showDefaultsView.update((v) => !v)}>
+          <Text>Toggle Defaults</Text>
         </Button>
       </View>
     </View>
