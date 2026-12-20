@@ -3,6 +3,7 @@ use std::fmt;
 use std::future::{poll_fn, ready};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Poll, Waker};
+use std::time::Duration;
 
 use nsh_core::JsonValue;
 use nsh_core::element::{EngineContext, EngineContextGuard, JsObject, from_json, to_json};
@@ -10,10 +11,11 @@ use nsh_core::fake::Fake;
 
 use crate::backend::{
     BackendFuture, BackendId, BackendSessionEvent, BackendSubscription, CameraBackend,
-    CaptureHandle, CaptureStartRequest, DevicesObserver, ScopedBackend, SessionEventObserver,
-    install_global_backend,
+    CaptureHandle, CaptureStartRequest, DevicesObserver, FrameSink, PreferredPixelFormat,
+    ScopedBackend, SessionEventObserver, install_global_backend,
 };
 use crate::error::{CameraError, CameraErrorKind};
+use crate::frame::{ColorRange, Frame, PixelFormat, PixelFormatKind, Plane, Rotation};
 use crate::types::{
     Authorization, CameraControlsEvent, CameraDevice, CameraFacing, CameraFormat,
     ExposureBiasRange, ExposureMode, FocusMode, InterruptionReason, Lens, NormalizedPoint,
@@ -80,6 +82,8 @@ pub struct FakeActiveCapture {
     pub exposure_point: Option<NormalizedPoint>,
     /// Effective [`StabilizationMode`] applied to this capture.
     pub stabilization: StabilizationMode,
+    /// Pixel layout the session's Frame Consumers asked this capture to deliver.
+    pub pixel_format: Option<PixelFormatKind>,
 }
 
 struct ActiveCaptureEntry {
@@ -89,18 +93,94 @@ struct ActiveCaptureEntry {
     fps: f64,
     paused: bool,
     controls: CameraControlsEvent,
+    pixel_format: Arc<PreferredPixelFormat>,
     observer: SessionEventObserver,
+    frames: FrameSink,
 }
 
-struct DeferredStartSlot {
-    result: Option<Result<Arc<dyn CaptureHandle>, CameraError>>,
+struct DeferredSlot<T> {
+    result: Option<T>,
     waker: Option<Waker>,
+}
+
+type SharedSlot<T> = Arc<Mutex<DeferredSlot<T>>>;
+
+fn deferred_slot<T>() -> SharedSlot<T> {
+    Arc::new(Mutex::new(DeferredSlot {
+        result: None,
+        waker: None,
+    }))
+}
+
+fn fulfill<T>(slot: &SharedSlot<T>, value: T) {
+    let waker = {
+        let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.result = Some(value);
+        slot.waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+async fn settle<T>(slot: SharedSlot<T>) -> T {
+    poll_fn(|cx| {
+        let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(result) = guard.result.take() {
+            return Poll::Ready(result);
+        }
+        guard.waker = Some(cx.waker().clone());
+        Poll::Pending
+    })
+    .await
 }
 
 struct DeferredStartEntry {
     request: CaptureStartRequest,
     observer: SessionEventObserver,
-    slot: Arc<Mutex<DeferredStartSlot>>,
+    frames: FrameSink,
+    slot: SharedSlot<Result<Arc<dyn CaptureHandle>, CameraError>>,
+}
+
+struct DeferredPauseChange {
+    capture_id: u64,
+    paused: bool,
+    slot: SharedSlot<Result<(), CameraError>>,
+}
+
+struct PendingWork {
+    starts: VecDeque<DeferredStartEntry>,
+    pause_changes: VecDeque<DeferredPauseChange>,
+}
+
+impl PendingWork {
+    fn take_from(state: &mut FakeCameraState) -> Self {
+        Self {
+            starts: std::mem::take(&mut state.deferred_starts),
+            pause_changes: std::mem::take(&mut state.deferred_pause_changes),
+        }
+    }
+
+    fn cancel(self) {
+        for entry in self.starts {
+            fulfill(
+                &entry.slot,
+                Err(CameraError::new(
+                    CameraErrorKind::Io,
+                    "fake camera reset while capture start was pending",
+                )),
+            );
+        }
+        for change in self.pause_changes {
+            fulfill(
+                &change.slot,
+                Err(CameraError::new(
+                    CameraErrorKind::Io,
+                    "fake camera reset while a pause change was pending",
+                )),
+            );
+        }
+    }
 }
 
 struct FakeCaptureHandle {
@@ -126,8 +206,24 @@ impl FakeCaptureHandle {
 
 impl CaptureHandle for FakeCaptureHandle {
     fn set_paused(&self, paused: bool) -> BackendFuture<Result<(), CameraError>> {
-        self.with_entry_mut(|entry| entry.paused = paused);
-        Box::pin(ready(Ok(())))
+        let slot = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.defer_pause_changes {
+                state.apply_pause_change(self.id, paused);
+                return Box::pin(ready(Ok(())));
+            }
+            let slot = deferred_slot();
+            state.deferred_pause_changes.push_back(DeferredPauseChange {
+                capture_id: self.id,
+                paused,
+                slot: slot.clone(),
+            });
+            slot
+        };
+        Box::pin(settle(slot))
     }
 
     fn reconfigure(
@@ -240,11 +336,13 @@ struct FakeCameraState {
     authorization_request_count: usize,
     start_error: Option<CameraError>,
     defer_starts: bool,
+    defer_pause_changes: bool,
     next_observer_id: u64,
     observers: Vec<(u64, DevicesObserver)>,
     next_capture_id: u64,
     active_captures: Vec<ActiveCaptureEntry>,
     deferred_starts: VecDeque<DeferredStartEntry>,
+    deferred_pause_changes: VecDeque<DeferredPauseChange>,
 }
 
 impl Default for FakeCameraState {
@@ -257,16 +355,28 @@ impl Default for FakeCameraState {
             authorization_request_count: 0,
             start_error: None,
             defer_starts: false,
+            defer_pause_changes: false,
             next_observer_id: 1,
             observers: Vec::new(),
             next_capture_id: 1,
             active_captures: Vec::new(),
             deferred_starts: VecDeque::new(),
+            deferred_pause_changes: VecDeque::new(),
         }
     }
 }
 
 impl FakeCameraState {
+    fn apply_pause_change(&mut self, capture_id: u64, paused: bool) {
+        if let Some(entry) = self
+            .active_captures
+            .iter_mut()
+            .find(|entry| entry.id == capture_id)
+        {
+            entry.paused = paused;
+        }
+    }
+
     fn snapshot_observers(&self) -> Vec<DevicesObserver> {
         self.observers
             .iter()
@@ -296,6 +406,7 @@ impl FakeCameraState {
         state_arc: &Arc<Mutex<FakeCameraState>>,
         request: CaptureStartRequest,
         observer: SessionEventObserver,
+        frames: FrameSink,
     ) -> Result<Arc<dyn CaptureHandle>, CameraError> {
         if let Some(error) = self.start_error.clone() {
             return Err(error);
@@ -314,7 +425,9 @@ impl FakeCameraState {
             fps: request.fps,
             paused: false,
             controls,
+            pixel_format: request.pixel_format,
             observer,
+            frames,
         });
         Ok(Arc::new(FakeCaptureHandle {
             id,
@@ -415,11 +528,11 @@ impl FakeCamera {
     fn reset_for_install(&self) {
         let cancelled = {
             let mut state = self.lock_state();
-            let pending = std::mem::take(&mut state.deferred_starts);
+            let pending = PendingWork::take_from(&mut state);
             *state = FakeCameraState::default();
             pending
         };
-        cancel_deferred_starts(cancelled);
+        cancelled.cancel();
     }
 
     /// Returns an [`EngineContext`] wired to this [`FakeCamera`] for isolated headless tests.
@@ -531,25 +644,48 @@ impl FakeCamera {
 
     /// Completes the oldest deferred capture start, returning `true` if one was pending.
     pub fn complete_next_start(&self) -> bool {
-        let completion = {
+        let (slot, result) = {
             let mut state = self.lock_state();
             let Some(pending) = state.deferred_starts.pop_front() else {
                 return false;
             };
-            let result = state.open_capture_locked(&self.state, pending.request, pending.observer);
+            let result = state.open_capture_locked(
+                &self.state,
+                pending.request,
+                pending.observer,
+                pending.frames,
+            );
             (pending.slot, result)
         };
-        let waker = {
-            let mut slot = completion
-                .0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            slot.result = Some(completion.1);
-            slot.waker.take()
+        fulfill(&slot, result);
+        true
+    }
+
+    /// Controls whether subsequent pause and resume requests from sessions stay pending until
+    /// [`Self::complete_next_pause_change`] is called.
+    pub fn set_defer_pause_changes(&self, defer: bool) {
+        self.lock_state().defer_pause_changes = defer;
+    }
+
+    /// Returns how many deferred pause and resume requests are awaiting completion.
+    pub fn pending_pause_change_count(&self) -> usize {
+        self.lock_state().deferred_pause_changes.len()
+    }
+
+    /// Completes the oldest deferred pause or resume request with `result`, applying the change
+    /// to its capture when `result` is `Ok`, and returns `true` if one was pending.
+    pub fn complete_next_pause_change(&self, result: Result<(), CameraError>) -> bool {
+        let slot = {
+            let mut state = self.lock_state();
+            let Some(change) = state.deferred_pause_changes.pop_front() else {
+                return false;
+            };
+            if result.is_ok() {
+                state.apply_pause_change(change.capture_id, change.paused);
+            }
+            change.slot
         };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        fulfill(&slot, result);
         true
     }
 
@@ -593,6 +729,22 @@ impl FakeCamera {
         }
     }
 
+    /// Lends `frame` to every capture open on `device_id` as a platform backend does on its
+    /// capture thread, invoking Frame Consumers synchronously before returning.
+    ///
+    /// Returns how many sessions lent the frame, which excludes sessions that are not
+    /// [`crate::CameraSessionState::Running`].
+    pub fn push_frame(&self, device_id: &str, frame: &Frame<'_>) -> usize {
+        let sinks: Vec<FrameSink> = self
+            .lock_state()
+            .active_captures
+            .iter()
+            .filter(|entry| entry.device_id == device_id)
+            .map(|entry| entry.frames.clone())
+            .collect();
+        sinks.iter().filter(|lend| lend(frame)).count()
+    }
+
     /// Returns snapshots of all captures currently open on this [`FakeCamera`].
     pub fn active_captures(&self) -> Vec<FakeActiveCapture> {
         self.lock_state()
@@ -612,6 +764,7 @@ impl FakeCamera {
                 focus_point: entry.controls.focus_point,
                 exposure_point: entry.controls.exposure_point,
                 stabilization: entry.controls.stabilization,
+                pixel_format: entry.pixel_format.get(),
             })
             .collect()
     }
@@ -623,7 +776,7 @@ impl FakeCamera {
             let mut state = self.lock_state();
             let defaults = FakeCameraState::default();
             let devices_changed = state.devices != defaults.devices;
-            let pending = std::mem::take(&mut state.deferred_starts);
+            let pending = PendingWork::take_from(&mut state);
             state.available = defaults.available;
             state.devices = defaults.devices;
             state.authorization = defaults.authorization;
@@ -631,33 +784,15 @@ impl FakeCamera {
             state.authorization_request_count = defaults.authorization_request_count;
             state.start_error = None;
             state.defer_starts = false;
+            state.defer_pause_changes = false;
             state.active_captures.clear();
             let notification =
                 devices_changed.then(|| (state.devices.clone(), state.snapshot_observers()));
             (notification, pending)
         };
-        cancel_deferred_starts(cancelled);
+        cancelled.cancel();
         if let Some((snapshot, observers)) = notification {
             notify_observers(&observers, &snapshot);
-        }
-    }
-}
-
-fn cancel_deferred_starts(pending: VecDeque<DeferredStartEntry>) {
-    for entry in pending {
-        let waker = {
-            let mut slot = entry
-                .slot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            slot.result = Some(Err(CameraError::new(
-                CameraErrorKind::Io,
-                "fake camera reset while capture start was pending",
-            )));
-            slot.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
         }
     }
 }
@@ -721,37 +856,24 @@ impl CameraBackend for FakeCamera {
         &self,
         request: CaptureStartRequest,
         observer: SessionEventObserver,
+        frames: FrameSink,
     ) -> BackendFuture<Result<Arc<dyn CaptureHandle>, CameraError>> {
-        let deferred = {
+        let slot = {
             let mut state = self.lock_state();
-            if state.defer_starts {
-                let slot = Arc::new(Mutex::new(DeferredStartSlot {
-                    result: None,
-                    waker: None,
-                }));
-                state.deferred_starts.push_back(DeferredStartEntry {
-                    request,
-                    observer,
-                    slot: slot.clone(),
-                });
-                Some(slot)
-            } else {
-                let result = state.open_capture_locked(&self.state, request, observer);
+            if !state.defer_starts {
+                let result = state.open_capture_locked(&self.state, request, observer, frames);
                 return Box::pin(ready(result));
             }
+            let slot = deferred_slot();
+            state.deferred_starts.push_back(DeferredStartEntry {
+                request,
+                observer,
+                frames,
+                slot: slot.clone(),
+            });
+            slot
         };
-        let slot = deferred.expect("deferred start slot created");
-        Box::pin(async move {
-            poll_fn(|cx| {
-                let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(result) = guard.result.take() {
-                    return Poll::Ready(result);
-                }
-                guard.waker = Some(cx.waker().clone());
-                Poll::Pending
-            })
-            .await
-        })
+        Box::pin(settle(slot))
     }
 }
 
@@ -764,6 +886,61 @@ struct FakeErrorInput {
 impl From<FakeErrorInput> for CameraError {
     fn from(input: FakeErrorInput) -> Self {
         CameraError::new(input.kind, input.message)
+    }
+}
+
+#[derive(Debug, Clone, JsObject)]
+struct FakePlaneInput {
+    data: Vec<u8>,
+    row_stride: usize,
+    pixel_stride: usize,
+}
+
+impl FakePlaneInput {
+    fn plane(&self) -> Plane<'_> {
+        Plane::new(&self.data, self.row_stride, self.pixel_stride)
+    }
+}
+
+#[derive(Debug, Clone, JsObject)]
+struct FakeFrameInput {
+    width: u32,
+    height: u32,
+    pixel_format: PixelFormatKind,
+    planes: Vec<FakePlaneInput>,
+    color_range: Option<ColorRange>,
+    rotation: Option<Rotation>,
+    timestamp_nanos: Option<u64>,
+}
+
+impl FakeFrameInput {
+    fn frame(&self) -> Result<Frame<'_>, CameraError> {
+        let pixels = match (self.pixel_format, self.planes.as_slice()) {
+            (PixelFormatKind::Yuv420, [y, u, v]) => PixelFormat::Yuv420 {
+                y: y.plane(),
+                u: u.plane(),
+                v: v.plane(),
+            },
+            (PixelFormatKind::Nv12, [y, uv]) => PixelFormat::Nv12 {
+                y: y.plane(),
+                uv: uv.plane(),
+            },
+            (PixelFormatKind::Bgra, [bgra]) => PixelFormat::Bgra(bgra.plane()),
+            (PixelFormatKind::Yuy2, [packed]) => PixelFormat::Yuy2(packed.plane()),
+            (pixel_format, planes) => {
+                return Err(CameraError::new(
+                    CameraErrorKind::InvalidArgument,
+                    format!(
+                        "{pixel_format:?} frames do not take {} plane(s)",
+                        planes.len()
+                    ),
+                ));
+            }
+        };
+        Ok(Frame::new(self.width, self.height, pixels)?
+            .with_color_range(self.color_range.unwrap_or_default())
+            .with_rotation(self.rotation.unwrap_or_default())
+            .with_timestamp(Duration::from_nanos(self.timestamp_nanos.unwrap_or(0))))
     }
 }
 
@@ -909,6 +1086,20 @@ impl Fake for RegisteredFake {
                     .map_err(|error| format!("{FAKE_NAME}.{method}: {error}"))?;
                 self.camera.inject_session_error(device_id, error);
                 Ok(JsonValue::Null)
+            }
+            "pushFrame" => {
+                expect_arg_count(method, args, 2)?;
+                let device_id = args[0]
+                    .as_str()
+                    .ok_or_else(|| format!("{FAKE_NAME}.{method}: expected string device id"))?;
+                let input = from_json::<FakeFrameInput>(&args[1])
+                    .map_err(|error| format!("{FAKE_NAME}.{method}: {error}"))?;
+                let frame = input
+                    .frame()
+                    .map_err(|error| format!("{FAKE_NAME}.{method}: {error}"))?;
+                Ok(JsonValue::from(
+                    self.camera.push_frame(device_id, &frame) as u64
+                ))
             }
             "activeCaptures" => {
                 expect_arg_count(method, args, 0)?;
