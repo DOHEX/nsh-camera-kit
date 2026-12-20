@@ -18,6 +18,11 @@ function errorCode(error: unknown): string {
   return typeof record?.code === "string" ? record.code : String(error);
 }
 
+function errorMessage(error: unknown): string {
+  const record = error as { message?: unknown };
+  return typeof record?.message === "string" ? record.message : String(error);
+}
+
 function summarizeDevices(devices: CameraDevice[]): string {
   return JSON.stringify(
     devices.map((device) => ({
@@ -74,6 +79,7 @@ function App() {
   const devices = signal<string>("[]");
   const action = signal<string>("0|none|none");
   const actions = signal<number>(0);
+  const failure = signal<string>("none");
   const frames = signal<FrameStats | null>(null);
   const previews = signal<PreviewSample[]>([]);
   const openCameras = signal<string>("none");
@@ -105,6 +111,7 @@ function App() {
     ["auth", authorization],
     ["state", state],
     ["action", action],
+    ["failure", failure],
     ["open", openCameras],
     ["devices", devices],
     ["active", () => summarizeActive(active())],
@@ -127,7 +134,10 @@ function App() {
     };
     void task()
       .then((value) => settle(value === undefined ? "ok" : String(value)))
-      .catch((error: unknown) => settle(errorCode(error)));
+      .catch((error: unknown) => {
+        failure.set(`${tag}: ${errorMessage(error)}`);
+        settle(errorCode(error));
+      });
   };
 
   const maxBias = () => active()?.exposureBiasRange?.max ?? 99;
@@ -198,7 +208,7 @@ function App() {
           <Text class="text-[10px]">Close</Text>
         </Button>
       </View>
-      <Text testID="status" class="text-xs">{`state:${state()} action:${action()} open:${openCameras()}`}</Text>
+      <Text testID="status" class="text-xs">{`state:${state()} action:${action()} open:${openCameras()} failure:${failure()}`}</Text>
     </View>
   );
 }

@@ -1,5 +1,5 @@
-use std::ffi::CString;
-use std::sync::Arc;
+use std::ffi::{CStr, CString, c_char};
+use std::sync::{Arc, OnceLock};
 
 use ndk_sys as sys;
 
@@ -46,6 +46,8 @@ const FULL_FRAME_DIAGONAL_MM: f64 = 43.27;
 const ULTRA_WIDE_BELOW_MM: f64 = 20.0;
 const TELEPHOTO_FROM_MM: f64 = 45.0;
 const NANOS_PER_SECOND: f64 = 1e9;
+const FIRST_API_WITH_ZOOM_RATIO: i32 = 30;
+const FIRST_API_WITH_FLASH_STRENGTH: i32 = 35;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SensorRect {
@@ -186,9 +188,17 @@ fn describe(id: CString, metadata: &Metadata) -> Option<Discovered> {
             }
         }
     };
+    let request_keys = metadata.i32s(Tag::ACAMERA_REQUEST_AVAILABLE_REQUEST_KEYS);
+    let writable = |tag: Tag, since: i32| {
+        device_api_level() >= since && request_keys.contains(&(tag.0 as i32))
+    };
     let ratio_range = metadata.f32s(Tag::ACAMERA_CONTROL_ZOOM_RATIO_RANGE);
     let (zoom, min_zoom, max_zoom) = match ratio_range[..] {
-        [min, max, ..] if min > 0.0 && max >= min => {
+        [min, max, ..]
+            if min > 0.0
+                && max >= min
+                && writable(Tag::ACAMERA_CONTROL_ZOOM_RATIO, FIRST_API_WITH_ZOOM_RATIO) =>
+        {
             (ZoomControl::Ratio, f64::from(min), f64::from(max))
         }
         _ => {
@@ -206,6 +216,12 @@ fn describe(id: CString, metadata: &Metadata) -> Option<Discovered> {
         .i32s(Tag::ACAMERA_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL)
         .first()
         .copied()
+        .filter(|_| {
+            writable(
+                Tag::ACAMERA_FLASH_STRENGTH_LEVEL,
+                FIRST_API_WITH_FLASH_STRENGTH,
+            )
+        })
         .unwrap_or(1);
     let focus_modes = metadata.u8s(Tag::ACAMERA_CONTROL_AF_AVAILABLE_MODES);
     let continuous_focus_mode = [
@@ -273,6 +289,27 @@ fn describe(id: CString, metadata: &Metadata) -> Option<Discovered> {
     Some(Discovered {
         device,
         profile: Arc::new(profile),
+    })
+}
+
+fn device_api_level() -> i32 {
+    static LEVEL: OnceLock<i32> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let mut value: [c_char; libc::PROP_VALUE_MAX as usize] = [0; libc::PROP_VALUE_MAX as usize];
+        // SAFETY: the name is NUL-terminated and `value` holds `PROP_VALUE_MAX` bytes, the most
+        // the call writes, including the terminating NUL.
+        let length = unsafe {
+            libc::__system_property_get(c"ro.build.version.sdk".as_ptr(), value.as_mut_ptr())
+        };
+        if length <= 0 {
+            return 0;
+        }
+        // SAFETY: the call above wrote a NUL-terminated value into `value`.
+        unsafe { CStr::from_ptr(value.as_ptr()) }
+            .to_str()
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0)
     })
 }
 
