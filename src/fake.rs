@@ -10,12 +10,13 @@ use nsh_core::element::{EngineContext, EngineContextGuard, JsObject, from_json, 
 use nsh_core::fake::Fake;
 
 use crate::backend::{
-    BackendFuture, BackendId, BackendSessionEvent, BackendSubscription, CameraBackend,
-    CaptureHandle, CaptureStartRequest, DevicesObserver, FrameSink, PreferredPixelFormat,
-    ScopedBackend, SessionEventObserver, install_global_backend,
+    AttachedPreviews, BackendFuture, BackendId, BackendSessionEvent, BackendSubscription,
+    CameraBackend, CaptureHandle, CaptureStartRequest, DevicesObserver, FrameSink,
+    PreferredPixelFormat, ScopedBackend, SessionEventObserver, install_global_backend,
 };
 use crate::error::{CameraError, CameraErrorKind};
 use crate::frame::{ColorRange, Frame, PixelFormat, PixelFormatKind, Plane, Rotation};
+use crate::geometry::CameraViewFit;
 use crate::types::{
     Authorization, CameraControlsEvent, CameraDevice, CameraFacing, CameraFormat,
     ExposureBiasRange, ExposureMode, FocusMode, InterruptionReason, Lens, NormalizedPoint,
@@ -86,6 +87,22 @@ pub struct FakeActiveCapture {
     pub pixel_format: Option<PixelFormatKind>,
 }
 
+/// Snapshot of a `CameraView` preview surface attached to an active [`FakeCamera`] capture.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[non_exhaustive]
+pub struct FakeAttachedPreview {
+    /// Stable identifier of the attached `CameraView` instance.
+    pub view_id: u64,
+    /// Identifier of the bound [`CameraDevice`].
+    pub device_id: String,
+    /// Configured [`CameraViewFit`] of this preview view.
+    pub fit: CameraViewFit,
+    /// Effective horizontal mirroring applied to this preview view.
+    pub mirrored: bool,
+    /// Whether this view currently holds active preview handoff priority on the capture.
+    pub active: bool,
+}
+
 struct ActiveCaptureEntry {
     id: u64,
     device_id: String,
@@ -94,6 +111,8 @@ struct ActiveCaptureEntry {
     paused: bool,
     controls: CameraControlsEvent,
     pixel_format: Arc<PreferredPixelFormat>,
+    previews: Arc<AttachedPreviews>,
+    rotation: Rotation,
     observer: SessionEventObserver,
     frames: FrameSink,
 }
@@ -268,6 +287,20 @@ impl CaptureHandle for FakeCaptureHandle {
             .map_or(StabilizationMode::Off, |entry| entry.controls.stabilization)
     }
 
+    fn preview_rotation(&self) -> Rotation {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .active_captures
+            .iter()
+            .find(|entry| entry.id == self.id)
+            .map_or(state.preview_rotation, |entry| entry.rotation)
+    }
+
+    fn on_previews_changed(&self) {}
+
     fn set_zoom(&self, zoom: f64) -> BackendFuture<Result<f64, CameraError>> {
         self.with_entry_mut(|entry| entry.controls.zoom = zoom);
         Box::pin(ready(Ok(zoom)))
@@ -334,6 +367,8 @@ struct FakeCameraState {
     authorization: Authorization,
     request_authorization_outcome: Authorization,
     authorization_request_count: usize,
+    capture_start_count: usize,
+    preview_rotation: Rotation,
     start_error: Option<CameraError>,
     defer_starts: bool,
     defer_pause_changes: bool,
@@ -353,6 +388,8 @@ impl Default for FakeCameraState {
             authorization: Authorization::NotDetermined,
             request_authorization_outcome: Authorization::Granted,
             authorization_request_count: 0,
+            capture_start_count: 0,
+            preview_rotation: Rotation::Upright,
             start_error: None,
             defer_starts: false,
             defer_pause_changes: false,
@@ -418,6 +455,8 @@ impl FakeCameraState {
         };
         let id = self.next_capture_id;
         self.next_capture_id = id.wrapping_add(1);
+        self.capture_start_count += 1;
+        let rotation = self.preview_rotation;
         self.active_captures.push(ActiveCaptureEntry {
             id,
             device_id: request.device_id,
@@ -426,6 +465,8 @@ impl FakeCameraState {
             paused: false,
             controls,
             pixel_format: request.pixel_format,
+            previews: request.previews,
+            rotation,
             observer,
             frames,
         });
@@ -745,6 +786,69 @@ impl FakeCamera {
         sinks.iter().filter(|lend| lend(frame)).count()
     }
 
+    /// Returns how many times hardware capture has been opened on this [`FakeCamera`].
+    pub fn capture_start_count(&self) -> usize {
+        self.lock_state().capture_start_count
+    }
+
+    /// Returns the preview [`Rotation`] currently reported by this [`FakeCamera`].
+    pub fn preview_rotation(&self) -> Rotation {
+        self.lock_state().preview_rotation
+    }
+
+    /// Updates the preview [`Rotation`] for future and currently active captures.
+    pub fn set_preview_rotation(&self, rotation: Rotation) {
+        let observers: Vec<SessionEventObserver> = {
+            let mut state = self.lock_state();
+            state.preview_rotation = rotation;
+            state
+                .active_captures
+                .iter_mut()
+                .map(|entry| {
+                    entry.rotation = rotation;
+                    entry.observer.clone()
+                })
+                .collect()
+        };
+        for observer in observers {
+            observer(BackendSessionEvent::RotationChanged(rotation));
+        }
+    }
+
+    /// Returns snapshots of all `CameraView` preview surfaces attached to currently active captures.
+    pub fn attached_previews(&self) -> Vec<FakeAttachedPreview> {
+        let captures: Vec<(String, Option<CameraFacing>, Arc<AttachedPreviews>)> = {
+            let state = self.lock_state();
+            state
+                .active_captures
+                .iter()
+                .map(|entry| {
+                    let facing = state
+                        .devices
+                        .iter()
+                        .find(|device| device.id == entry.device_id)
+                        .map(|device| device.facing);
+                    (entry.device_id.clone(), facing, entry.previews.clone())
+                })
+                .collect()
+        };
+        let mut attached = Vec::new();
+        for (device_id, facing, previews) in captures {
+            let list = previews.snapshot();
+            let active_id = list.last().map(|entry| entry.view_id);
+            for entry in list {
+                attached.push(FakeAttachedPreview {
+                    view_id: entry.view_id,
+                    device_id: device_id.clone(),
+                    fit: entry.fit,
+                    mirrored: entry.mirror.resolve(facing),
+                    active: active_id == Some(entry.view_id),
+                });
+            }
+        }
+        attached
+    }
+
     /// Returns snapshots of all captures currently open on this [`FakeCamera`].
     pub fn active_captures(&self) -> Vec<FakeActiveCapture> {
         self.lock_state()
@@ -782,6 +886,8 @@ impl FakeCamera {
             state.authorization = defaults.authorization;
             state.request_authorization_outcome = defaults.request_authorization_outcome;
             state.authorization_request_count = defaults.authorization_request_count;
+            state.capture_start_count = 0;
+            state.preview_rotation = Rotation::Upright;
             state.start_error = None;
             state.defer_starts = false;
             state.defer_pause_changes = false;
@@ -1105,6 +1211,22 @@ impl Fake for RegisteredFake {
                 expect_arg_count(method, args, 0)?;
                 to_json(&self.camera.active_captures())
                     .map_err(|error| format!("{FAKE_NAME}.{method}: {error}"))
+            }
+            "captureStartCount" => {
+                expect_arg_count(method, args, 0)?;
+                Ok(JsonValue::from(self.camera.capture_start_count() as u64))
+            }
+            "attachedPreviews" => {
+                expect_arg_count(method, args, 0)?;
+                to_json(&self.camera.attached_previews())
+                    .map_err(|error| format!("{FAKE_NAME}.{method}: {error}"))
+            }
+            "setPreviewRotation" => {
+                expect_arg_count(method, args, 1)?;
+                let rotation = from_json::<Rotation>(&args[0])
+                    .map_err(|error| format!("{FAKE_NAME}.{method}: {error}"))?;
+                self.camera.set_preview_rotation(rotation);
+                Ok(JsonValue::Null)
             }
             _ => Err(format!("{FAKE_NAME}: unknown method `{method}`")),
         }

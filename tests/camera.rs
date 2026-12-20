@@ -197,7 +197,7 @@ fn tsx_declarations_match_registered_native_module_exports() {
         .collect();
     assert_eq!(
         export_names,
-        ["Camera", "CameraErrorCodes", "CameraSession"]
+        ["CameraView", "Camera", "CameraErrorCodes", "CameraSession"]
     );
 
     let declared = declarations(&registry, &[]);
@@ -321,6 +321,31 @@ fn tsx_declarations_match_registered_native_module_exports() {
         "  focusPoint?: NormalizedPoint | null;",
         "  exposurePoint?: NormalizedPoint | null;",
         "  stabilization: StabilizationMode;",
+        "export interface CameraViewProps extends Omit<ComponentHostProps, \"accessibilityLabel\"> {",
+        "  session: CameraSession;",
+        "  fit?: CameraViewFit;",
+        "  mirrored?: CameraViewMirror;",
+        "  accessibilityLabel?: string | null;",
+        "  children?: JSX.Element;",
+        "  onGeometryChange?: (event: ViewfinderGeometry) => void;",
+        "export declare const CameraView: ((props: CameraViewProps) => JSX.Element);",
+        "export type CameraViewFit = \"cover\" | \"contain\";",
+        "export type CameraViewMirror = \"auto\" | \"on\" | \"off\";",
+        "export type Rotation = \"upright\" | \"clockwise90\" | \"clockwise180\" | \"clockwise270\";",
+        "export interface ViewRect {",
+        "  x: number;",
+        "  y: number;",
+        "  width: number;",
+        "  height: number;",
+        "export interface ViewfinderGeometry {",
+        "  viewWidth: number;",
+        "  viewHeight: number;",
+        "  frameWidth: number;",
+        "  frameHeight: number;",
+        "  rotation: Rotation;",
+        "  fit: CameraViewFit;",
+        "  mirrored: boolean;",
+        "  contentRect: ViewRect;",
     ] {
         assert!(
             declared.contains(wanted),
