@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(target_os = "android")]
+mod android;
 mod backend;
 mod camera;
 mod channel;
@@ -37,4 +39,9 @@ fn native(registry: &mut Registry) {
         .module::<CameraErrorCodes>()
         .class::<session::js::CameraSession>()
         .fake(FAKE_NAME, fake::registered_fake());
+}
+
+#[native_components(android)]
+fn android_components(components: &nsh::Components) {
+    android::register(components);
 }
