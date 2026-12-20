@@ -6,6 +6,7 @@ mod channel;
 mod error;
 mod fake;
 mod format;
+mod frame;
 mod session;
 mod types;
 
@@ -19,7 +20,8 @@ pub use crate::{
     },
     fake::{FAKE_NAME, FakeActiveCapture, FakeCamera, FakeCameraGuard},
     format::{CameraSessionConfig, Resolution, ResolvedCaptureConfig, select_camera_format},
-    session::CameraSession,
+    frame::{ColorRange, Frame, FrameRect, PixelFormat, PixelFormatKind, Plane, Rotation},
+    session::{CameraSession, FrameConsumerOptions, FrameSubscription},
     types::{
         Authorization, CameraControlsEvent, CameraDevice, CameraErrorEvent, CameraFacing,
         CameraFormat, CameraInterruptedEvent, CameraSessionEvent, CameraSessionState,

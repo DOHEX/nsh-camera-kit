@@ -1514,3 +1514,34 @@ fn start_clamps_non_unit_min_zoom_and_controls_survive_pause_without_superseded_
     assert_eq!(session.zoom(), 5.0);
     assert_eq!(fake.active_captures()[0].zoom, 5.0);
 }
+
+#[test]
+fn backend_interruptions_and_errors_still_reach_a_session_after_pause_resume_and_configure() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+
+    block_on_ready(session.start()).unwrap();
+    block_on_ready(session.pause()).unwrap();
+    block_on_ready(session.resume()).unwrap();
+    fake.inject_interruption(InterruptionReason::System);
+    assert_eq!(session.state(), CameraSessionState::Interrupted);
+    fake.end_interruption(InterruptionReason::System);
+    assert_eq!(session.state(), CameraSessionState::Running);
+
+    block_on_ready(
+        session.configure(
+            CameraSessionConfig::new()
+                .with_device_id("fake-back")
+                .with_format(CameraFormat::new(1920, 1080, 15.0, 30.0)),
+        ),
+    )
+    .unwrap();
+    fake.inject_session_error(
+        "fake-back",
+        CameraError::new(CameraErrorKind::Io, "pipeline crashed"),
+    );
+    assert_eq!(session.state(), CameraSessionState::Idle);
+    assert!(fake.active_captures().is_empty());
+}

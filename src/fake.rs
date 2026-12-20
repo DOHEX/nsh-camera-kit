@@ -3,6 +3,7 @@ use std::fmt;
 use std::future::{poll_fn, ready};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Poll, Waker};
+use std::time::Duration;
 
 use nsh_core::JsonValue;
 use nsh_core::element::{EngineContext, EngineContextGuard, JsObject, from_json, to_json};
@@ -10,10 +11,11 @@ use nsh_core::fake::Fake;
 
 use crate::backend::{
     BackendFuture, BackendId, BackendSessionEvent, BackendSubscription, CameraBackend,
-    CaptureHandle, CaptureStartRequest, DevicesObserver, ScopedBackend, SessionEventObserver,
-    install_global_backend,
+    CaptureHandle, CaptureStartRequest, DevicesObserver, FrameSink, ScopedBackend,
+    SessionEventObserver, install_global_backend,
 };
 use crate::error::{CameraError, CameraErrorKind};
+use crate::frame::{ColorRange, Frame, PixelFormat, PixelFormatKind, Plane, Rotation};
 use crate::types::{
     Authorization, CameraControlsEvent, CameraDevice, CameraFacing, CameraFormat,
     ExposureBiasRange, ExposureMode, FocusMode, InterruptionReason, Lens, NormalizedPoint,
@@ -80,6 +82,8 @@ pub struct FakeActiveCapture {
     pub exposure_point: Option<NormalizedPoint>,
     /// Effective [`StabilizationMode`] applied to this capture.
     pub stabilization: StabilizationMode,
+    /// Pixel layout the session's Frame Consumers asked this capture to deliver.
+    pub pixel_format: Option<PixelFormatKind>,
 }
 
 struct ActiveCaptureEntry {
@@ -89,7 +93,9 @@ struct ActiveCaptureEntry {
     fps: f64,
     paused: bool,
     controls: CameraControlsEvent,
+    pixel_format: Option<PixelFormatKind>,
     observer: SessionEventObserver,
+    frames: FrameSink,
 }
 
 struct DeferredStartSlot {
@@ -100,6 +106,7 @@ struct DeferredStartSlot {
 struct DeferredStartEntry {
     request: CaptureStartRequest,
     observer: SessionEventObserver,
+    frames: FrameSink,
     slot: Arc<Mutex<DeferredStartSlot>>,
 }
 
@@ -170,6 +177,10 @@ impl CaptureHandle for FakeCaptureHandle {
             .iter()
             .find(|entry| entry.id == self.id)
             .map_or(StabilizationMode::Off, |entry| entry.controls.stabilization)
+    }
+
+    fn request_pixel_format(&self, pixel_format: Option<PixelFormatKind>) {
+        self.with_entry_mut(|entry| entry.pixel_format = pixel_format);
     }
 
     fn set_zoom(&self, zoom: f64) -> BackendFuture<Result<f64, CameraError>> {
@@ -296,6 +307,7 @@ impl FakeCameraState {
         state_arc: &Arc<Mutex<FakeCameraState>>,
         request: CaptureStartRequest,
         observer: SessionEventObserver,
+        frames: FrameSink,
     ) -> Result<Arc<dyn CaptureHandle>, CameraError> {
         if let Some(error) = self.start_error.clone() {
             return Err(error);
@@ -314,7 +326,9 @@ impl FakeCameraState {
             fps: request.fps,
             paused: false,
             controls,
+            pixel_format: request.pixel_format,
             observer,
+            frames,
         });
         Ok(Arc::new(FakeCaptureHandle {
             id,
@@ -536,7 +550,12 @@ impl FakeCamera {
             let Some(pending) = state.deferred_starts.pop_front() else {
                 return false;
             };
-            let result = state.open_capture_locked(&self.state, pending.request, pending.observer);
+            let result = state.open_capture_locked(
+                &self.state,
+                pending.request,
+                pending.observer,
+                pending.frames,
+            );
             (pending.slot, result)
         };
         let waker = {
@@ -593,6 +612,22 @@ impl FakeCamera {
         }
     }
 
+    /// Lends `frame` to every capture open on `device_id` as a platform backend does on its
+    /// capture thread, invoking Frame Consumers synchronously before returning.
+    ///
+    /// Returns how many sessions lent the frame, which excludes sessions that are not
+    /// [`crate::CameraSessionState::Running`].
+    pub fn push_frame(&self, device_id: &str, frame: &Frame<'_>) -> usize {
+        let sinks: Vec<FrameSink> = self
+            .lock_state()
+            .active_captures
+            .iter()
+            .filter(|entry| entry.device_id == device_id)
+            .map(|entry| entry.frames.clone())
+            .collect();
+        sinks.iter().filter(|lend| lend(frame)).count()
+    }
+
     /// Returns snapshots of all captures currently open on this [`FakeCamera`].
     pub fn active_captures(&self) -> Vec<FakeActiveCapture> {
         self.lock_state()
@@ -612,6 +647,7 @@ impl FakeCamera {
                 focus_point: entry.controls.focus_point,
                 exposure_point: entry.controls.exposure_point,
                 stabilization: entry.controls.stabilization,
+                pixel_format: entry.pixel_format,
             })
             .collect()
     }
@@ -721,6 +757,7 @@ impl CameraBackend for FakeCamera {
         &self,
         request: CaptureStartRequest,
         observer: SessionEventObserver,
+        frames: FrameSink,
     ) -> BackendFuture<Result<Arc<dyn CaptureHandle>, CameraError>> {
         let deferred = {
             let mut state = self.lock_state();
@@ -732,11 +769,12 @@ impl CameraBackend for FakeCamera {
                 state.deferred_starts.push_back(DeferredStartEntry {
                     request,
                     observer,
+                    frames,
                     slot: slot.clone(),
                 });
                 Some(slot)
             } else {
-                let result = state.open_capture_locked(&self.state, request, observer);
+                let result = state.open_capture_locked(&self.state, request, observer, frames);
                 return Box::pin(ready(result));
             }
         };
@@ -764,6 +802,68 @@ struct FakeErrorInput {
 impl From<FakeErrorInput> for CameraError {
     fn from(input: FakeErrorInput) -> Self {
         CameraError::new(input.kind, input.message)
+    }
+}
+
+#[derive(Debug, Clone, JsObject)]
+struct FakePlaneInput {
+    data: Vec<u8>,
+    row_stride: usize,
+    pixel_stride: usize,
+}
+
+impl FakePlaneInput {
+    fn plane(&self) -> Plane<'_> {
+        Plane::new(&self.data, self.row_stride, self.pixel_stride)
+    }
+}
+
+#[derive(Debug, Clone, JsObject)]
+struct FakeFrameInput {
+    width: u32,
+    height: u32,
+    pixel_format: PixelFormatKind,
+    planes: Vec<FakePlaneInput>,
+    color_range: Option<ColorRange>,
+    rotation: Option<Rotation>,
+    timestamp_nanos: Option<u64>,
+}
+
+impl FakeFrameInput {
+    fn frame(&self) -> Result<Frame<'_>, CameraError> {
+        let expected_planes = match self.pixel_format {
+            PixelFormatKind::Yuv420 => 3,
+            PixelFormatKind::Nv12 => 2,
+            PixelFormatKind::Bgra | PixelFormatKind::Yuy2 => 1,
+        };
+        if self.planes.len() != expected_planes {
+            return Err(CameraError::new(
+                CameraErrorKind::InvalidArgument,
+                format!(
+                    "{:?} frames take {expected_planes} plane(s), got {}",
+                    self.pixel_format,
+                    self.planes.len()
+                ),
+            ));
+        }
+        let plane = |index: usize| self.planes[index].plane();
+        let pixels = match self.pixel_format {
+            PixelFormatKind::Yuv420 => PixelFormat::Yuv420 {
+                y: plane(0),
+                u: plane(1),
+                v: plane(2),
+            },
+            PixelFormatKind::Nv12 => PixelFormat::Nv12 {
+                y: plane(0),
+                uv: plane(1),
+            },
+            PixelFormatKind::Bgra => PixelFormat::Bgra(plane(0)),
+            PixelFormatKind::Yuy2 => PixelFormat::Yuy2(plane(0)),
+        };
+        Ok(Frame::new(self.width, self.height, pixels)?
+            .with_color_range(self.color_range.unwrap_or_default())
+            .with_rotation(self.rotation.unwrap_or_default())
+            .with_timestamp(Duration::from_nanos(self.timestamp_nanos.unwrap_or(0))))
     }
 }
 
@@ -909,6 +1009,20 @@ impl Fake for RegisteredFake {
                     .map_err(|error| format!("{FAKE_NAME}.{method}: {error}"))?;
                 self.camera.inject_session_error(device_id, error);
                 Ok(JsonValue::Null)
+            }
+            "pushFrame" => {
+                expect_arg_count(method, args, 2)?;
+                let device_id = args[0]
+                    .as_str()
+                    .ok_or_else(|| format!("{FAKE_NAME}.{method}: expected string device id"))?;
+                let input = from_json::<FakeFrameInput>(&args[1])
+                    .map_err(|error| format!("{FAKE_NAME}.{method}: {error}"))?;
+                let frame = input
+                    .frame()
+                    .map_err(|error| format!("{FAKE_NAME}.{method}: {error}"))?;
+                Ok(JsonValue::from(
+                    self.camera.push_frame(device_id, &frame) as u64
+                ))
             }
             "activeCaptures" => {
                 expect_arg_count(method, args, 0)?;

@@ -1,3 +1,4 @@
+mod consumers;
 pub(crate) mod js;
 mod lease;
 
@@ -12,15 +13,18 @@ use nsh_core::element::{EngineId, Owner, create_root, engine_id};
 use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::{effect, lifecycle, spawn, untracked};
 
+use self::consumers::FrameConsumers;
+pub use self::consumers::{FrameConsumerOptions, FrameSubscription};
 use self::lease::DeviceLease;
 use crate::backend::{
     BackendSessionEvent, BackendSubscription, CameraBackend, CaptureHandle, CaptureStartRequest,
-    SessionEventObserver, active_backend, is_surface_supported,
+    FrameSink, SessionEventObserver, active_backend, is_surface_supported,
 };
 use crate::camera::CameraSubscription;
 use crate::channel::{EventChannel, StopFlag};
 use crate::error::{CameraError, CameraErrorKind};
 use crate::format::{CameraSessionConfig, ResolvedCaptureConfig, select_camera_format};
+use crate::frame::{Frame, PixelFormatKind};
 use crate::types::{
     Authorization, CameraControlsEvent, CameraDevice, CameraErrorEvent, CameraFormat,
     CameraInterruptedEvent, CameraSessionEvent, CameraSessionState, CameraStateEvent, ExposureMode,
@@ -36,6 +40,7 @@ thread_local! {
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CAPTURE_TOKEN: AtomicU64 = AtomicU64::new(1);
 static NEXT_DIRECT_SESSION_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +117,8 @@ struct SessionData {
     watched_device_id: Option<String>,
     controls: CameraControlsEvent,
     capture: Option<Arc<dyn CaptureHandle>>,
+    capture_token: Option<u64>,
+    frame_consumers: FrameConsumers,
     lease: Option<DeviceLease>,
     device_subscription: Option<BackendSubscription>,
     interruption: Option<ActiveInterruption>,
@@ -132,6 +139,8 @@ impl SessionData {
             watched_device_id: None,
             controls: CameraControlsEvent::default(),
             capture: None,
+            capture_token: None,
+            frame_consumers: FrameConsumers::default(),
             lease: None,
             device_subscription: None,
             interruption: None,
@@ -155,12 +164,29 @@ impl SessionData {
 
     fn take_capture(&mut self) -> Option<Arc<dyn CaptureHandle>> {
         self.bump_capture_epoch();
+        self.capture_token = None;
         self.capture.take()
     }
 
-    fn set_capture(&mut self, capture: Arc<dyn CaptureHandle>) {
+    fn set_capture(
+        &mut self,
+        capture: Arc<dyn CaptureHandle>,
+        capture_token: u64,
+        requested_pixel_format: Option<PixelFormatKind>,
+    ) {
         self.bump_capture_epoch();
+        self.capture_token = Some(capture_token);
         self.capture = Some(capture);
+        self.sync_pixel_format(requested_pixel_format);
+    }
+
+    fn sync_pixel_format(&self, requested: Option<PixelFormatKind>) {
+        let preferred = self.frame_consumers.preferred_pixel_format();
+        if preferred != requested
+            && let Some(capture) = &self.capture
+        {
+            capture.request_pixel_format(preferred);
+        }
     }
 
     fn update_controls(
@@ -215,6 +241,13 @@ impl ReleasedHardware {
     }
 }
 
+struct OpenedCapture {
+    handle: Arc<dyn CaptureHandle>,
+    controls: CameraControlsEvent,
+    capture_token: u64,
+    pixel_format: Option<PixelFormatKind>,
+}
+
 struct CloseTransition {
     state_event: CameraStateEvent,
     controls_reset: Option<CameraControlsEvent>,
@@ -246,6 +279,29 @@ impl SessionInner {
     fn remove_observer(&self, id: u64) {
         let mut data = self.lock_data();
         data.observers.retain(|(entry_id, _)| *entry_id != id);
+    }
+
+    fn remove_frame_consumer(&self, id: u64) {
+        let mut data = self.lock_data();
+        let requested = data.frame_consumers.preferred_pixel_format();
+        data.frame_consumers.remove(id);
+        data.sync_pixel_format(requested);
+    }
+
+    fn lend_frame(&self, capture_token: u64, frame: &Frame<'_>) -> bool {
+        let consumers = {
+            let data = self.lock_data();
+            if data.state != CameraSessionState::Running
+                || data.capture_token != Some(capture_token)
+            {
+                return false;
+            }
+            data.frame_consumers.snapshot()
+        };
+        for consumer in consumers.iter() {
+            consumer.offer(frame);
+        }
+        true
     }
 
     fn begin_close(&self) -> Option<CloseTransition> {
@@ -404,8 +460,9 @@ async fn apply_controls_to_capture(
 /// Stateful owner of a configured or running camera capture pipeline.
 ///
 /// `CameraSession` owns the selected [`CameraDevice`], [`CameraFormat`], lifecycle transitions,
-/// runtime hardware controls, and event subscriptions independently of any mounted preview view.
-/// Dropping the last handle to a session immediately releases its hardware resources.
+/// runtime hardware controls, event subscriptions, and registered Frame Consumers independently
+/// of any mounted preview view. Dropping the last handle to a session immediately releases its
+/// hardware resources.
 #[derive(Clone)]
 pub struct CameraSession {
     inner: Arc<SessionInner>,
@@ -1337,6 +1394,38 @@ impl CameraSession {
         })
     }
 
+    /// Registers a Frame Consumer that borrows every [`Frame`] the session lends.
+    ///
+    /// The session lends frames only while [`CameraSessionState::Running`]. `consumer` runs
+    /// synchronously on the platform capture thread with a `&Frame` borrowed from the capture
+    /// buffer, which the backend reclaims when `consumer` returns; keep it short and copy only
+    /// the pixels it needs. Dropping the returned [`FrameSubscription`] or calling
+    /// [`FrameSubscription::unsubscribe`] stops delivery.
+    pub fn on_frame(
+        &self,
+        consumer: impl Fn(&Frame<'_>) + Send + Sync + 'static,
+    ) -> FrameSubscription {
+        self.on_frame_with(FrameConsumerOptions::new(), consumer)
+    }
+
+    /// Registers a Frame Consumer like [`CameraSession::on_frame`] with delivery hints.
+    ///
+    /// [`FrameConsumerOptions::decimation`] thins the frames this consumer receives, and
+    /// [`FrameConsumerOptions::pixel_format`] asks the capture hardware for a pixel layout,
+    /// applied immediately to a running capture.
+    pub fn on_frame_with(
+        &self,
+        options: FrameConsumerOptions,
+        consumer: impl Fn(&Frame<'_>) + Send + Sync + 'static,
+    ) -> FrameSubscription {
+        let mut data = self.inner.lock_data();
+        let requested = data.frame_consumers.preferred_pixel_format();
+        let consumer = data.frame_consumers.add(options, Box::new(consumer));
+        data.sync_pixel_format(requested);
+        drop(data);
+        FrameSubscription::new(Arc::downgrade(&self.inner), consumer)
+    }
+
     async fn preflight_access(&self, backend: &Arc<dyn CameraBackend>) -> Result<(), CameraError> {
         if !is_surface_supported() || !backend.available().await {
             return Err(CameraError::unavailable(
@@ -1610,13 +1699,14 @@ impl CameraSession {
             old_sub.cancel();
         }
 
-        let (capture, applied_controls) = match self
+        let OpenedCapture {
+            handle: capture,
+            controls: applied_controls,
+            capture_token,
+            pixel_format,
+        } = self
             .open_capture_for_generation(&backend, my_gen, &resolved, target_state, requested_stab)
-            .await
-        {
-            Ok(opened) => opened,
-            Err(error) => return Err(error),
-        };
+            .await?;
 
         if config.pause_in_background && is_backgrounded() {
             capture.stop_sync();
@@ -1640,7 +1730,7 @@ impl CameraSession {
             data.state = target_state;
             let controls_event = data.update_controls(|controls| *controls = applied_controls);
             data.active = Some(resolved);
-            data.set_capture(capture);
+            data.set_capture(capture, capture_token, pixel_format);
             data.interruption = None;
             (
                 CameraStateEvent::new(previous, target_state),
@@ -1729,8 +1819,17 @@ impl CameraSession {
         resolved: &ResolvedCaptureConfig,
         target_state: CameraSessionState,
         stabilization: StabilizationMode,
-    ) -> Result<(Arc<dyn CaptureHandle>, CameraControlsEvent), CameraError> {
-        let observer = self.make_backend_event_observer(my_gen);
+    ) -> Result<OpenedCapture, CameraError> {
+        let capture_token = NEXT_CAPTURE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let pixel_format = self
+            .inner
+            .lock_data()
+            .frame_consumers
+            .preferred_pixel_format();
+        let observer = self.make_backend_event_observer(BackendEventSource {
+            generation: my_gen,
+            capture_token,
+        });
         let capture = match backend
             .start_capture(
                 CaptureStartRequest {
@@ -1738,8 +1837,10 @@ impl CameraSession {
                     format: resolved.format,
                     fps: resolved.fps,
                     stabilization,
+                    pixel_format,
                 },
                 observer,
+                self.make_frame_sink(capture_token),
             )
             .await
         {
@@ -1795,7 +1896,12 @@ impl CameraSession {
             }
         }
 
-        Ok((capture, applied_controls))
+        Ok(OpenedCapture {
+            handle: capture,
+            controls: applied_controls,
+            capture_token,
+            pixel_format,
+        })
     }
 
     async fn replace_active_device(
@@ -1841,7 +1947,12 @@ impl CameraSession {
         old_released.release_async().await;
 
         let requested_stab = requested_stabilization(&resolved.device, &next_config);
-        let (capture, applied_controls) = self
+        let OpenedCapture {
+            handle: capture,
+            controls: applied_controls,
+            capture_token,
+            pixel_format,
+        } = self
             .open_capture_for_generation(&backend, my_gen, &resolved, target_state, requested_stab)
             .await?;
 
@@ -1855,7 +1966,7 @@ impl CameraSession {
             data.config = next_config;
             let controls_event = data.update_controls(|controls| *controls = applied_controls);
             data.active = Some(resolved);
-            data.set_capture(capture);
+            data.set_capture(capture, capture_token, pixel_format);
             (controls_event, data.snapshot_observers())
         };
 
@@ -1924,10 +2035,18 @@ impl CameraSession {
         }))
     }
 
-    fn make_backend_event_observer(&self, expected_gen: u64) -> SessionEventObserver {
+    fn make_frame_sink(&self, capture_token: u64) -> FrameSink {
+        let weak = Arc::downgrade(&self.inner);
+        Arc::new(move |frame| {
+            weak.upgrade()
+                .is_some_and(|inner| inner.lend_frame(capture_token, frame))
+        })
+    }
+
+    fn make_backend_event_observer(&self, source: BackendEventSource) -> SessionEventObserver {
         let weak = Arc::downgrade(&self.inner);
         Arc::new(move |event| {
-            handle_backend_event(&weak, expected_gen, event);
+            handle_backend_event(&weak, source, event);
         })
     }
 }
@@ -2026,7 +2145,23 @@ fn handle_hotplug_update(weak: &Weak<SessionInner>, watched_id: &str, devices: &
     }
 }
 
-fn handle_backend_event(weak: &Weak<SessionInner>, expected_gen: u64, event: BackendSessionEvent) {
+#[derive(Debug, Clone, Copy)]
+struct BackendEventSource {
+    generation: u64,
+    capture_token: u64,
+}
+
+impl BackendEventSource {
+    fn is_current(self, data: &SessionData) -> bool {
+        data.generation == self.generation || data.capture_token == Some(self.capture_token)
+    }
+}
+
+fn handle_backend_event(
+    weak: &Weak<SessionInner>,
+    source: BackendEventSource,
+    event: BackendSessionEvent,
+) {
     let Some(inner) = weak.upgrade() else {
         return;
     };
@@ -2034,7 +2169,7 @@ fn handle_backend_event(weak: &Weak<SessionInner>, expected_gen: u64, event: Bac
         BackendSessionEvent::Interrupted { reason } => {
             let (previous, observers) = {
                 let mut data = inner.lock_data();
-                if data.generation != expected_gen
+                if !source.is_current(&data)
                     || !matches!(
                         data.state,
                         CameraSessionState::Running | CameraSessionState::Paused
@@ -2074,8 +2209,7 @@ fn handle_backend_event(weak: &Weak<SessionInner>, expected_gen: u64, event: Bac
 
             let outcome = {
                 let mut data = inner.lock_data();
-                if data.generation != expected_gen || data.state != CameraSessionState::Interrupted
-                {
+                if !source.is_current(&data) || data.state != CameraSessionState::Interrupted {
                     return;
                 }
                 let Some(active) = data.interruption else {
@@ -2138,7 +2272,7 @@ fn handle_backend_event(weak: &Weak<SessionInner>, expected_gen: u64, event: Bac
         BackendSessionEvent::Error(error) => {
             let (previous, released, controls_reset, observers) = {
                 let mut data = inner.lock_data();
-                if data.generation != expected_gen || data.state == CameraSessionState::Closed {
+                if !source.is_current(&data) || data.state == CameraSessionState::Closed {
                     return;
                 }
                 let previous = data.state;

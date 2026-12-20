@@ -61,6 +61,7 @@ test("CameraSession covers lifecycle, explicit format, switchDevice, idempotent 
       focusPoint: null,
       exposurePoint: null,
       stabilization: "off",
+      pixelFormat: null,
     },
   ]);
 
@@ -84,6 +85,7 @@ test("CameraSession covers lifecycle, explicit format, switchDevice, idempotent 
       focusPoint: null,
       exposurePoint: null,
       stabilization: "off",
+      pixelFormat: null,
     },
   ]);
 
@@ -113,6 +115,7 @@ test("CameraSession covers lifecycle, explicit format, switchDevice, idempotent 
       focusPoint: null,
       exposurePoint: null,
       stabilization: "off",
+      pixelFormat: null,
     },
   ]);
 
@@ -229,6 +232,7 @@ test("CameraSession honors pauseInBackground true vs false and unsubscribe stops
       focusPoint: null,
       exposurePoint: null,
       stabilization: "off",
+      pixelFormat: null,
     },
   ]);
 
@@ -379,4 +383,63 @@ test("CameraSession runtime controls clamp, validate coords, fail with ERR_UNSUP
   await app.waitFor("text:action:expose-at:Error:ERR_UNSUPPORTED:unsupported");
   await app.press("id:ev-high-btn");
   await app.waitFor("text:action:ev-high:Error:ERR_UNSUPPORTED:unsupported");
+});
+
+test("Fake Camera pushFrame lends frames only to running sessions of the device and validates planes", async () => {
+  const app = await open("./SessionHarness.tsx");
+  await app.waitFor("text:action:ready");
+  const frame = {
+    width: 3,
+    height: 2,
+    pixelFormat: "yuv420",
+    planes: [
+      { data: [16, 32, 48, 0, 64, 80, 96], rowStride: 4, pixelStride: 1 },
+      { data: [128, 0, 128], rowStride: 4, pixelStride: 2 },
+      { data: [128, 0, 128], rowStride: 4, pixelStride: 2 },
+    ],
+    colorRange: "full",
+    rotation: "clockwise270",
+    timestampNanos: 33_000_000,
+  };
+
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(0);
+
+  await app.fake(FAKE, "setAuthorization", ["granted"]);
+  await app.press("id:start-btn");
+  await app.waitFor("text:action:start:ok");
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(1);
+  expect(await app.fake(FAKE, "pushFrame", ["fake-front", frame])).toBe(0);
+
+  await app.press("id:start-competitor-btn");
+  await app.waitFor("text:action:competitor:Error:EBUSY:busy");
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(1);
+
+  await app.press("id:pause-btn");
+  await app.waitFor("text:action:pause:ok");
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(0);
+
+  await app.press("id:resume-btn");
+  await app.waitFor("text:action:resume:ok");
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(1);
+
+  await app.fake(FAKE, "injectInterruption", ["system"]);
+  await app.waitFor("text:interrupts:true:system");
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(0);
+  await app.fake(FAKE, "endInterruption", ["system"]);
+  await app.waitFor("text:interrupts:true:system,false:system");
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(1);
+
+  await expect(
+    app.fake(FAKE, "pushFrame", ["fake-back", { ...frame, planes: frame.planes.slice(0, 2) }]),
+  ).rejects.toThrow("pushFrame");
+  await expect(
+    app.fake(FAKE, "pushFrame", [
+      "fake-back",
+      { ...frame, planes: [{ data: [1, 2], rowStride: 4, pixelStride: 1 }, ...frame.planes.slice(1)] },
+    ]),
+  ).rejects.toThrow("pushFrame");
+
+  await app.press("id:stop-btn");
+  await app.waitFor("text:action:stop:ok");
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(0);
 });

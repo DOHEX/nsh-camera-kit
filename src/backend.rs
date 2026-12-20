@@ -6,6 +6,7 @@ use nsh_core::platform::{Idiom, Os};
 use nsh_core::prelude::{engine_context, idiom, platform_name, try_os, untracked};
 
 use crate::error::CameraError;
+use crate::frame::{Frame, PixelFormatKind};
 use crate::types::{
     Authorization, CameraDevice, CameraFormat, ExposureMode, FocusMode, InterruptionReason,
     NormalizedPoint, StabilizationMode, TorchMode,
@@ -14,12 +15,14 @@ use crate::types::{
 pub(crate) type BackendFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 pub(crate) type DevicesObserver = Arc<dyn Fn(Vec<CameraDevice>) + Send + Sync>;
 pub(crate) type SessionEventObserver = Arc<dyn Fn(BackendSessionEvent) + Send + Sync>;
+pub(crate) type FrameSink = Arc<dyn Fn(&Frame<'_>) -> bool + Send + Sync>;
 
 pub(crate) struct CaptureStartRequest {
     pub(crate) device_id: String,
     pub(crate) format: CameraFormat,
     pub(crate) fps: f64,
     pub(crate) stabilization: StabilizationMode,
+    pub(crate) pixel_format: Option<PixelFormatKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +41,7 @@ pub(crate) trait CaptureHandle: Send + Sync {
         stabilization: StabilizationMode,
     ) -> BackendFuture<Result<StabilizationMode, CameraError>>;
     fn effective_stabilization(&self) -> StabilizationMode;
+    fn request_pixel_format(&self, pixel_format: Option<PixelFormatKind>);
     fn set_zoom(&self, zoom: f64) -> BackendFuture<Result<f64, CameraError>>;
     fn set_torch(&self, mode: TorchMode) -> BackendFuture<Result<(), CameraError>>;
     fn set_torch_level(&self, level: f64) -> BackendFuture<Result<f64, CameraError>>;
@@ -105,6 +109,7 @@ pub(crate) trait CameraBackend: Send + Sync {
         &self,
         request: CaptureStartRequest,
         observer: SessionEventObserver,
+        frames: FrameSink,
     ) -> BackendFuture<Result<Arc<dyn CaptureHandle>, CameraError>>;
 }
 
@@ -149,6 +154,7 @@ impl CameraBackend for UnavailableBackend {
         &self,
         _request: CaptureStartRequest,
         _observer: SessionEventObserver,
+        _frames: FrameSink,
     ) -> BackendFuture<Result<Arc<dyn CaptureHandle>, CameraError>> {
         Box::pin(ready(Err(CameraError::unavailable(
             "live camera capture is unavailable on this platform",
