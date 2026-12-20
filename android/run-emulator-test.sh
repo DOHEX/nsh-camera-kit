@@ -3,7 +3,7 @@ set -eu
 
 host_package=com.longbridge.nsh.host
 here=$(cd "$(dirname "$0")" && pwd)
-app="$here/../examples/android-spike"
+app="$here/../examples/android-camera"
 
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
 ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}
