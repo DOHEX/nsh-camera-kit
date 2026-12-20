@@ -806,7 +806,7 @@ impl CaptureShared {
             Err(error)
                 if matches!(
                     error.kind(),
-                    CameraErrorKind::Busy | CameraErrorKind::Denied
+                    CameraErrorKind::Busy | CameraErrorKind::Unavailable
                 ) =>
             {
                 log::info!(
@@ -1040,7 +1040,10 @@ impl CaptureHandle for AndroidCapture {
     }
 
     fn set_exposure_mode(&self, mode: ExposureMode) -> BackendFuture<Result<(), CameraError>> {
-        self.shared.control(move |_, state| {
+        self.shared.control(move |shared, state| {
+            if mode == ExposureMode::Locked && !shared.profile.supports_exposure_lock() {
+                return Err(unsupported("exposure lock"));
+            }
             state.controls.exposure_locked = mode == ExposureMode::Locked;
             if !state.controls.exposure_locked {
                 state.controls.exposure_point = None;

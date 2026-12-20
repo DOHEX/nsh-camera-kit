@@ -93,8 +93,8 @@ impl Controls {
     }
 
     pub(crate) fn effective_stabilization(&self, profile: &DeviceProfile) -> StabilizationMode {
-        if profile.supports_stabilization() {
-            self.stabilization
+        if profile.supports_stabilization() && self.stabilization != StabilizationMode::Off {
+            StabilizationMode::Standard
         } else {
             StabilizationMode::Off
         }

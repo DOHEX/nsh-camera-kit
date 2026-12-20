@@ -41,6 +41,8 @@ const VIDEO_STABILIZATION_ON: u8 =
     sys::acamera_metadata_enum_acamera_control_video_stabilization_mode::ACAMERA_CONTROL_VIDEO_STABILIZATION_MODE_ON.0 as u8;
 const OPTICAL_STABILIZATION_ON: u8 =
     sys::acamera_metadata_enum_acamera_lens_optical_stabilization_mode::ACAMERA_LENS_OPTICAL_STABILIZATION_MODE_ON.0 as u8;
+const AE_LOCK_AVAILABLE: u8 =
+    sys::acamera_metadata_enum_acamera_control_ae_lock_available::ACAMERA_CONTROL_AE_LOCK_AVAILABLE_TRUE.0 as u8;
 const MAX_FORMAT_EDGE: i32 = 1920;
 const FULL_FRAME_DIAGONAL_MM: f64 = 43.27;
 const ULTRA_WIDE_BELOW_MM: f64 = 20.0;
@@ -85,6 +87,7 @@ pub(crate) struct DeviceProfile {
     pub(crate) supports_auto_focus: bool,
     pub(crate) max_focus_regions: i32,
     pub(crate) max_exposure_regions: i32,
+    pub(crate) exposure_lock: bool,
     pub(crate) exposure_compensation: Option<ExposureCompensation>,
     pub(crate) fps_ranges: Vec<(i32, i32)>,
     pub(crate) video_stabilization: bool,
@@ -106,6 +109,10 @@ impl DeviceProfile {
 
     pub(crate) fn supports_exposure_point(&self) -> bool {
         self.max_exposure_regions > 0
+    }
+
+    pub(crate) fn supports_exposure_lock(&self) -> bool {
+        self.exposure_lock
     }
 
     pub(crate) fn supports_stabilization(&self) -> bool {
@@ -239,6 +246,8 @@ fn describe(id: CString, metadata: &Metadata) -> Option<Discovered> {
             _ => (0, 0),
         };
     let exposure_compensation = exposure_compensation(metadata);
+    let exposure_lock =
+        metadata.u8s(Tag::ACAMERA_CONTROL_AE_LOCK_AVAILABLE).first() == Some(&AE_LOCK_AVAILABLE);
     let video_stabilization = metadata
         .u8s(Tag::ACAMERA_CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
         .contains(&VIDEO_STABILIZATION_ON);
@@ -267,6 +276,7 @@ fn describe(id: CString, metadata: &Metadata) -> Option<Discovered> {
         supports_auto_focus,
         max_focus_regions,
         max_exposure_regions,
+        exposure_lock,
         exposure_compensation,
         fps_ranges,
         video_stabilization,
