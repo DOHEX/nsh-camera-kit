@@ -3,13 +3,12 @@ use std::sync::Arc;
 
 use ndk_sys as sys;
 
-use super::ndk::{CameraManager, Metadata};
+use super::ndk::{CameraManager, Metadata, YUV_420_888};
 use crate::error::CameraError;
 use crate::types::{CameraDevice, CameraFacing, CameraFormat, ExposureBiasRange, Lens};
 
 type Tag = sys::acamera_metadata_tag;
 
-const YUV_420_888: i32 = sys::AIMAGE_FORMATS::AIMAGE_FORMAT_YUV_420_888.0 as i32;
 const PRIVATE: i32 = sys::AIMAGE_FORMATS::AIMAGE_FORMAT_PRIVATE.0 as i32;
 const STREAM_OUTPUT: i32 =
     sys::acamera_metadata_enum_acamera_scaler_available_stream_configurations::ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT.0 as i32;
@@ -28,7 +27,7 @@ const CAPABILITY_LOGICAL_MULTI_CAMERA: u8 =
 const FLASH_AVAILABLE: u8 =
     sys::acamera_metadata_enum_acamera_flash_info_available::ACAMERA_FLASH_INFO_AVAILABLE_TRUE.0
         as u8;
-pub(crate) const AF_MODE_OFF: u8 =
+const AF_MODE_OFF: u8 =
     sys::acamera_metadata_enum_acamera_control_af_mode::ACAMERA_CONTROL_AF_MODE_OFF.0 as u8;
 pub(crate) const AF_MODE_AUTO: u8 =
     sys::acamera_metadata_enum_acamera_control_af_mode::ACAMERA_CONTROL_AF_MODE_AUTO.0 as u8;
@@ -88,6 +87,28 @@ pub(crate) struct DeviceProfile {
     pub(crate) fps_ranges: Vec<(i32, i32)>,
     pub(crate) video_stabilization: bool,
     pub(crate) optical_stabilization: bool,
+}
+
+impl DeviceProfile {
+    pub(crate) fn supports_torch_level(&self) -> bool {
+        self.has_flash && self.torch_strength_levels > 1
+    }
+
+    pub(crate) fn controls_focus(&self) -> bool {
+        self.supports_auto_focus || self.continuous_focus_mode != AF_MODE_OFF
+    }
+
+    pub(crate) fn supports_focus_point(&self) -> bool {
+        self.supports_auto_focus && self.max_focus_regions > 0
+    }
+
+    pub(crate) fn supports_exposure_point(&self) -> bool {
+        self.max_exposure_regions > 0
+    }
+
+    pub(crate) fn supports_stabilization(&self) -> bool {
+        self.video_stabilization || self.optical_stabilization
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -216,20 +237,6 @@ fn describe(id: CString, metadata: &Metadata) -> Option<Discovered> {
         .rem_euclid(360);
 
     let id_text = id.to_string_lossy().into_owned();
-    let device = CameraDevice::new(id_text.clone(), label(facing, &id_text), facing, lens)
-        .with_torch(has_flash)
-        .with_torch_level(has_flash && torch_strength_levels > 1)
-        .with_zoom_range(min_zoom, max_zoom)
-        .with_focus_point(max_focus_regions > 0 && supports_auto_focus)
-        .with_exposure_point(max_exposure_regions > 0)
-        .with_exposure_bias_range(exposure_compensation.map(|compensation| {
-            ExposureBiasRange::new(
-                f64::from(compensation.min) * compensation.step,
-                f64::from(compensation.max) * compensation.step,
-            )
-        }))
-        .with_stabilization(video_stabilization || optical_stabilization)
-        .with_formats(formats);
     let profile = DeviceProfile {
         id,
         facing,
@@ -249,6 +256,20 @@ fn describe(id: CString, metadata: &Metadata) -> Option<Discovered> {
         video_stabilization,
         optical_stabilization,
     };
+    let device = CameraDevice::new(id_text.clone(), label(facing, &id_text), facing, lens)
+        .with_torch(profile.has_flash)
+        .with_torch_level(profile.supports_torch_level())
+        .with_zoom_range(min_zoom, max_zoom)
+        .with_focus_point(profile.supports_focus_point())
+        .with_exposure_point(profile.supports_exposure_point())
+        .with_exposure_bias_range(exposure_compensation.map(|compensation| {
+            ExposureBiasRange::new(
+                f64::from(compensation.min) * compensation.step,
+                f64::from(compensation.max) * compensation.step,
+            )
+        }))
+        .with_stabilization(profile.supports_stabilization())
+        .with_formats(formats);
     Some(Discovered {
         device,
         profile: Arc::new(profile),

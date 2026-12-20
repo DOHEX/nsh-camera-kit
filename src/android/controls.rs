@@ -61,6 +61,7 @@ pub(crate) struct Controls {
     pub(crate) torch_level: f64,
     pub(crate) exposure_index: i32,
     pub(crate) exposure_locked: bool,
+    pub(crate) focus_locked: bool,
     pub(crate) focus_point: Option<NormalizedPoint>,
     pub(crate) exposure_point: Option<NormalizedPoint>,
     pub(crate) stabilization: StabilizationMode,
@@ -75,6 +76,7 @@ impl Controls {
             torch_level: 1.0,
             exposure_index: 0,
             exposure_locked: false,
+            focus_locked: false,
             focus_point: None,
             exposure_point: None,
             stabilization,
@@ -82,9 +84,16 @@ impl Controls {
         }
     }
 
+    pub(crate) fn held_focus_trigger(&self) -> FocusTrigger {
+        if self.focus_locked || self.focus_point.is_some() {
+            FocusTrigger::Start
+        } else {
+            FocusTrigger::Idle
+        }
+    }
+
     pub(crate) fn effective_stabilization(&self, profile: &DeviceProfile) -> StabilizationMode {
-        let supported = profile.video_stabilization || profile.optical_stabilization;
-        if supported {
+        if profile.supports_stabilization() {
             self.stabilization
         } else {
             StabilizationMode::Off
@@ -174,7 +183,7 @@ pub(crate) fn apply(
             region.as_slice().as_flattened(),
         )?;
     }
-    let focusing_on_point = controls.focus_point.is_some() && profile.supports_auto_focus;
+    let focusing_on_point = controls.focus_point.is_some() && profile.supports_focus_point();
     let focus_mode = if focusing_on_point {
         AF_MODE_AUTO
     } else {

@@ -50,6 +50,7 @@ type Preview = {
   lumaMin: number;
   lumaMax: number;
   checksum: number;
+  textureTimestamp: number;
 };
 
 type Geometry = { frameWidth: number; frameHeight: number; rotation: string; fit: string; mirrored: boolean };
@@ -98,6 +99,11 @@ async function act(app: App, id: string): Promise<string> {
   return field(app, "action").split("|")[2];
 }
 
+async function previewAdvances(app: App, index: number): Promise<void> {
+  const start = previews(app)[index]?.textureTimestamp ?? 0;
+  await app.waitUntil(() => (previews(app)[index]?.textureTimestamp ?? 0) > start, { timeout: STEP_TIMEOUT });
+}
+
 async function framesGrow(app: App, by: number): Promise<void> {
   const start = frames(app).count;
   await app.waitUntil(() => frames(app).count >= start + by, { timeout: STEP_TIMEOUT });
@@ -144,6 +150,7 @@ test("the NDK Camera2 backend previews in a TextureView, lends frames, pauses, a
   expect(geometry.fit).toBe("cover");
   expect(geometry.mirrored).toBe(false);
   await app.waitUntil(() => painted(previews(app)[0]), { timeout: STEP_TIMEOUT });
+  await previewAdvances(app, 0);
 
   expect(await act(app, "pause")).toBe("ok");
   await app.waitFor("text:state:paused", { timeout: STEP_TIMEOUT });
@@ -154,11 +161,13 @@ test("the NDK Camera2 backend previews in a TextureView, lends frames, pauses, a
   expect(frames(app).count).toBe(held);
   expect(painted(previews(app)[0])).toBe(true);
   expect(previews(app)[0].checksum).toBe(heldPicture.checksum);
+  expect(previews(app)[0].textureTimestamp).toBe(heldPicture.textureTimestamp);
   expect(field(app, "open")).toBe(active.id);
 
   expect(await act(app, "resume")).toBe("ok");
   await app.waitFor("text:state:running", { timeout: STEP_TIMEOUT });
   await framesGrow(app, LIVE_FRAMES);
+  await previewAdvances(app, 0);
 
   expect(distance(await act(app, "zoom-max"), active.maxZoom)).toBeLessThan(TOLERANCE);
   expect(distance(await act(app, "zoom-min"), active.minZoom)).toBeLessThan(TOLERANCE);
@@ -172,7 +181,12 @@ test("the NDK Camera2 backend previews in a TextureView, lends frames, pauses, a
   expect(await act(app, "torch-off")).toBe(active.hasTorch ? "ok" : "ERR_UNSUPPORTED");
   expect(await act(app, "focus")).toBe(active.supportsFocusPoint ? "ok" : "ERR_UNSUPPORTED");
   expect(await act(app, "expose")).toBe(active.supportsExposurePoint ? "ok" : "ERR_UNSUPPORTED");
-  expect(await act(app, "lock-focus")).toBe("ok");
+  const locked = await act(app, "lock-focus");
+  if (active.supportsFocusPoint) {
+    expect(locked).toBe("ok");
+  } else {
+    expect(["ok", "ERR_UNSUPPORTED"]).toContain(locked);
+  }
   expect(await act(app, "auto-focus")).toBe("ok");
   await framesGrow(app, LIVE_FRAMES);
 
@@ -181,11 +195,18 @@ test("the NDK Camera2 backend previews in a TextureView, lends frames, pauses, a
 
   await app.press("id:second-view");
   await app.waitUntil(() => previews(app).length === 2 && painted(previews(app)[1]), { timeout: STEP_TIMEOUT });
+  await previewAdvances(app, 1);
+  await app.wait(SETTLE_MS);
+  const handedOff = previews(app);
   await framesGrow(app, LIVE_FRAMES);
+  await previewAdvances(app, 1);
+  expect(previews(app)[0].textureTimestamp).toBe(handedOff[0].textureTimestamp);
+  expect(painted(previews(app)[0])).toBe(true);
   expect(field(app, "open")).toBe(active.id);
   expect(field(app, "state")).toBe("running");
   await app.press("id:second-view");
   await app.waitUntil(() => previews(app).length === 1, { timeout: STEP_TIMEOUT });
+  await previewAdvances(app, 0);
   await framesGrow(app, LIVE_FRAMES);
   expect(painted(previews(app)[0])).toBe(true);
   expect(field(app, "open")).toBe(active.id);

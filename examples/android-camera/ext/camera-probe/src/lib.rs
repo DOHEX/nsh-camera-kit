@@ -32,6 +32,7 @@ pub struct PreviewSample {
     pub luma_min: u32,
     pub luma_max: u32,
     pub checksum: u32,
+    pub texture_timestamp: u64,
 }
 
 struct Tally {

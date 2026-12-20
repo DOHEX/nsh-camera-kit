@@ -128,6 +128,18 @@ fn sample(env: &mut JNIEnv<'_>, view: &GlobalRef) -> JniResult<PreviewSample> {
     if !env.call_method(view, "isAvailable", "()Z", &[])?.z()? {
         return Ok(sample);
     }
+    let texture = env
+        .call_method(
+            view,
+            "getSurfaceTexture",
+            "()Landroid/graphics/SurfaceTexture;",
+            &[],
+        )?
+        .l()?;
+    if !texture.is_null() {
+        let timestamp = env.call_method(&texture, "getTimestamp", "()J", &[])?.j()?;
+        sample.texture_timestamp = timestamp.max(0) as u64;
+    }
     let bitmap = env
         .call_method(
             view,

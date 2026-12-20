@@ -6,6 +6,8 @@ use ndk_sys as sys;
 
 use crate::error::{CameraError, CameraErrorKind};
 
+pub(crate) const YUV_420_888: i32 = sys::AIMAGE_FORMATS::AIMAGE_FORMAT_YUV_420_888.0 as i32;
+
 pub(crate) type Release<T> = unsafe extern "C" fn(*mut T);
 
 pub(crate) struct Owned<T> {
@@ -74,7 +76,8 @@ pub(crate) fn camera_status(status: sys::camera_status_t, call: &str) -> Result<
         return Ok(());
     }
     let kind = match status {
-        sys::camera_status_t::ACAMERA_ERROR_PERMISSION_DENIED => CameraErrorKind::Denied,
+        sys::camera_status_t::ACAMERA_ERROR_PERMISSION_DENIED
+        | sys::camera_status_t::ACAMERA_ERROR_CAMERA_DISABLED => CameraErrorKind::Denied,
         sys::camera_status_t::ACAMERA_ERROR_CAMERA_IN_USE
         | sys::camera_status_t::ACAMERA_ERROR_MAX_CAMERA_IN_USE => CameraErrorKind::Busy,
         sys::camera_status_t::ACAMERA_ERROR_CAMERA_DISCONNECTED => CameraErrorKind::DeviceNotFound,

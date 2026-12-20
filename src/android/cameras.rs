@@ -15,6 +15,7 @@ use crate::types::CameraDevice;
 type AvailableCallback = Arc<dyn Fn() + Send + Sync>;
 
 static NEXT_LISTENER: AtomicU64 = AtomicU64::new(1);
+static LISTENING: OnceLock<&'static Cameras> = OnceLock::new();
 
 struct Waiter {
     id: u64,
@@ -60,13 +61,14 @@ impl Cameras {
     }
 
     fn listen(&'static self) -> Result<(), CameraError> {
+        LISTENING.get_or_init(|| self);
         let callbacks = Box::leak(Box::new(sys::ACameraManager_AvailabilityCallbacks {
-            context: ptr::from_ref(self).cast_mut().cast::<c_void>(),
+            context: ptr::null_mut(),
             onCameraAvailable: Some(camera_available),
             onCameraUnavailable: Some(camera_unavailable),
         }));
-        // SAFETY: the manager and the leaked callbacks, whose context is this leaked `Cameras`,
-        // live for the process.
+        // SAFETY: the manager and the leaked callbacks live for the process, and the callbacks
+        // carry no context: they find the process-wide `Cameras` in `LISTENING`.
         camera_status(
             unsafe {
                 sys::ACameraManager_registerAvailabilityCallback(self.manager.as_ptr(), callbacks)
@@ -188,14 +190,14 @@ impl Cameras {
 
 /// # Safety
 ///
-/// `context` is the leaked `Cameras` that `Cameras::listen` registered, and `camera_id` is
-/// null or a NUL-terminated string that lives for the callback.
-unsafe fn availability(context: *mut c_void, camera_id: *const c_char, available: bool) {
-    if context.is_null() || camera_id.is_null() {
+/// `camera_id` is null or a NUL-terminated string that lives for the callback.
+unsafe fn availability(camera_id: *const c_char, available: bool) {
+    let Some(cameras) = LISTENING.get().copied() else {
+        return;
+    };
+    if camera_id.is_null() {
         return;
     }
-    // SAFETY: guaranteed by the caller.
-    let cameras = unsafe { &*context.cast::<Cameras>() };
     // SAFETY: guaranteed by the caller.
     let camera_id = unsafe { CStr::from_ptr(camera_id) }
         .to_string_lossy()
@@ -208,13 +210,12 @@ unsafe fn availability(context: *mut c_void, camera_id: *const c_char, available
     }
 }
 
-unsafe extern "C" fn camera_available(context: *mut c_void, camera_id: *const c_char) {
-    // SAFETY: the NDK passes back the context `Cameras::listen` registered and a camera id
-    // that lives for the callback.
-    unsafe { availability(context, camera_id, true) };
+unsafe extern "C" fn camera_available(_context: *mut c_void, camera_id: *const c_char) {
+    // SAFETY: the NDK passes a camera id that lives for the callback.
+    unsafe { availability(camera_id, true) };
 }
 
-unsafe extern "C" fn camera_unavailable(context: *mut c_void, camera_id: *const c_char) {
+unsafe extern "C" fn camera_unavailable(_context: *mut c_void, camera_id: *const c_char) {
     // SAFETY: as above.
-    unsafe { availability(context, camera_id, false) };
+    unsafe { availability(camera_id, false) };
 }

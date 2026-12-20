@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
 use std::future::ready;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -14,8 +14,8 @@ use super::controls::{self, Controls, FocusTrigger};
 use super::device::DeviceProfile;
 use super::display;
 use super::ndk::{
-    CaptureRequest, Owned, Registration, camera_status, io_error, media_status, output_target,
-    session_output,
+    CaptureRequest, Owned, Registration, YUV_420_888, camera_status, io_error, media_status,
+    output_target, session_output,
 };
 use super::surfaces::{self, PreviewContent, PreviewSurface, PreviewTexture};
 use super::worker::Worker;
@@ -30,7 +30,6 @@ use crate::types::{
     StabilizationMode, TorchMode,
 };
 
-const YUV_420_888: i32 = sys::AIMAGE_FORMATS::AIMAGE_FORMAT_YUV_420_888.0 as i32;
 const MAX_IMAGES: i32 = 4;
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 const DEVICE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,8 +41,8 @@ static CAPTURES: LazyLock<Mutex<HashMap<u64, Weak<CaptureShared>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static SESSIONS: LazyLock<Mutex<HashMap<u64, Arc<SessionClosed>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static HELD_DEVICES: LazyLock<(Mutex<HashSet<String>>, Condvar)> =
-    LazyLock::new(|| (Mutex::new(HashSet::new()), Condvar::new()));
+static HELD_DEVICES: LazyLock<(Mutex<HashMap<String, u64>>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(HashMap::new()), Condvar::new()));
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -71,6 +70,7 @@ fn capture_for(context: *mut c_void) -> Option<Arc<CaptureShared>> {
 
 struct DeviceHold {
     camera_id: String,
+    token: u64,
 }
 
 impl DeviceHold {
@@ -79,7 +79,7 @@ impl DeviceHold {
         let guard = lock(held);
         let (mut guard, timeout) = released
             .wait_timeout_while(guard, DEVICE_RELEASE_TIMEOUT, |held| {
-                held.contains(camera_id)
+                held.contains_key(camera_id)
             })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if timeout.timed_out() {
@@ -87,9 +87,11 @@ impl DeviceHold {
                 "nsh-camera-kit: camera {camera_id} is still being released; opening it anyway"
             );
         }
-        guard.insert(camera_id.to_owned());
+        let token = next_context();
+        guard.insert(camera_id.to_owned(), token);
         Self {
             camera_id: camera_id.to_owned(),
+            token,
         }
     }
 }
@@ -97,7 +99,11 @@ impl DeviceHold {
 impl Drop for DeviceHold {
     fn drop(&mut self) {
         let (held, released) = &*HELD_DEVICES;
-        lock(held).remove(&self.camera_id);
+        let mut held = lock(held);
+        if held.get(&self.camera_id) == Some(&self.token) {
+            held.remove(&self.camera_id);
+        }
+        drop(held);
         released.notify_all();
     }
 }
@@ -257,12 +263,16 @@ impl Drop for Session {
     }
 }
 
+struct PreviewOutput {
+    output: Owned<sys::ACaptureSessionOutput>,
+    _surface: PreviewSurface,
+}
+
 struct PreviewLink {
     view_id: u64,
     generation: u64,
     target: Owned<sys::ACameraOutputTarget>,
-    output: Owned<sys::ACaptureSessionOutput>,
-    _surface: PreviewSurface,
+    output: PreviewOutput,
 }
 
 impl PreviewLink {
@@ -281,20 +291,31 @@ impl PreviewLink {
             view_id,
             generation: texture.generation,
             target,
-            output,
-            _surface: surface,
+            output: PreviewOutput {
+                output,
+                _surface: surface,
+            },
         })
     }
+}
+
+struct ReaderOutput {
+    output: Owned<sys::ACaptureSessionOutput>,
+    reader: Owned<sys::AImageReader>,
+    _listener: Registration<sys::AImageReader_ImageListener>,
+}
+
+struct ReleasedStreams {
+    _preview: Option<PreviewOutput>,
+    _reader: ReaderOutput,
 }
 
 struct Streams {
     session: Option<Session>,
     request: CaptureRequest,
-    _reader_target: Owned<sys::ACameraOutputTarget>,
+    reader_target: Owned<sys::ACameraOutputTarget>,
     preview: Option<PreviewLink>,
-    reader_output: Owned<sys::ACaptureSessionOutput>,
-    reader: Owned<sys::AImageReader>,
-    _listener: Registration<sys::AImageReader_ImageListener>,
+    reader: ReaderOutput,
     format: CameraFormat,
 }
 
@@ -305,6 +326,10 @@ impl Streams {
         state: &CaptureState,
     ) -> Result<Self, CameraError> {
         let format = state.format;
+        let mut listener = Registration::new(sys::AImageReader_ImageListener {
+            context: context_pointer(shared.id),
+            onImageAvailable: Some(image_available),
+        });
         let mut reader = ptr::null_mut();
         // SAFETY: `reader` receives an owned reader for a size the device lists for YUV_420_888.
         media_status(
@@ -322,10 +347,6 @@ impl Streams {
         // SAFETY: a reader the call above returned, freed once by `AImageReader_delete`.
         let reader = unsafe { Owned::new(reader, sys::AImageReader_delete) }
             .ok_or_else(|| io_error("AImageReader_new returned null"))?;
-        let mut listener = Registration::new(sys::AImageReader_ImageListener {
-            context: context_pointer(shared.id),
-            onImageAvailable: Some(image_available),
-        });
         // SAFETY: the reader is live and the listener carries only the capture's context id,
         // which `image_available` looks up, so a late callback reads no freed memory.
         media_status(
@@ -358,19 +379,22 @@ impl Streams {
             FocusTrigger::Idle,
         )?;
         let mut outputs = vec![&reader_output];
-        outputs.extend(preview.as_ref().map(|link| &link.output));
+        outputs.extend(preview.as_ref().map(|link| &link.output.output));
         let session = Session::create(device, &outputs)?;
         if !state.paused {
             session.repeat(&request)?;
+            hold_focus(&session, &request, &shared.profile, format, &state.controls)?;
         }
         Ok(Self {
             session: Some(session),
             request,
-            _reader_target: reader_target,
+            reader_target,
             preview,
-            reader_output,
-            reader,
-            _listener: listener,
+            reader: ReaderOutput {
+                output: reader_output,
+                reader,
+                _listener: listener,
+            },
             format,
         })
     }
@@ -390,29 +414,42 @@ impl Streams {
         if let Some(session) = &self.session {
             session.stop_repeating();
         }
-        if let Some(previous) = &self.preview {
-            self.request.remove_target(&previous.target);
-        }
-        if let Some(link) = &next {
-            self.request.add_target(&link.target)?;
-        }
-        let mut outputs = vec![&self.reader_output];
-        outputs.extend(next.as_ref().map(|link| &link.output));
+        let mut outputs = vec![&self.reader.output];
+        outputs.extend(next.as_ref().map(|link| &link.output.output));
         let session = Session::create(device, &outputs)?;
         drop(self.session.replace(session));
-        drop(std::mem::replace(&mut self.preview, next));
+        let previous = std::mem::replace(&mut self.preview, next);
+        if let Some(previous) = &previous {
+            self.request.remove_target(&previous.target);
+        }
+        if let Some(link) = &self.preview {
+            self.request.add_target(&link.target)?;
+        }
+        drop(previous);
         if !paused && let Some(session) = &self.session {
             session.repeat(&self.request)?;
         }
         Ok(())
     }
-}
 
-impl Drop for Streams {
-    fn drop(&mut self) {
+    fn close(self) -> ReleasedStreams {
         // SAFETY: the reader is live; a null listener unregisters the image callback.
-        unsafe { sys::AImageReader_setImageListener(self.reader.as_ptr(), ptr::null_mut()) };
-        drop(self.session.take());
+        unsafe { sys::AImageReader_setImageListener(self.reader.reader.as_ptr(), ptr::null_mut()) };
+        let Self {
+            session,
+            request,
+            reader_target,
+            preview,
+            reader,
+            ..
+        } = self;
+        drop(session);
+        drop(request);
+        drop(reader_target);
+        ReleasedStreams {
+            _preview: preview.map(|link| link.output),
+            _reader: reader,
+        }
     }
 }
 
@@ -420,6 +457,7 @@ struct Hardware {
     streams: Option<Streams>,
     device: Owned<sys::ACameraDevice>,
     _callbacks: Registration<sys::ACameraDevice_StateCallbacks>,
+    released: Option<ReleasedStreams>,
     _hold: DeviceHold,
 }
 
@@ -453,14 +491,21 @@ impl Hardware {
             streams: Some(streams),
             device,
             _callbacks: callbacks,
+            released: None,
             _hold: hold,
         })
+    }
+
+    fn release_streams(&mut self) {
+        if let Some(streams) = self.streams.take() {
+            drop(streams.close());
+        }
     }
 }
 
 impl Drop for Hardware {
     fn drop(&mut self) {
-        drop(self.streams.take());
+        self.released = self.streams.take().map(Streams::close);
     }
 }
 
@@ -503,24 +548,13 @@ impl CaptureShared {
     }
 
     fn rotation(&self) -> Rotation {
-        match self.rotation.load(Ordering::Acquire) {
-            1 => Rotation::Clockwise90,
-            2 => Rotation::Clockwise180,
-            3 => Rotation::Clockwise270,
-            _ => Rotation::Upright,
-        }
+        rotation_of(self.rotation.load(Ordering::Acquire))
     }
 
     fn display_rotated(&self, display_degrees: i32) {
-        let next = frame_rotation(&self.profile, display_degrees);
-        let quarter_turns = match next {
-            Rotation::Clockwise90 => 1,
-            Rotation::Clockwise180 => 2,
-            Rotation::Clockwise270 => 3,
-            _ => 0,
-        };
-        if self.rotation.swap(quarter_turns, Ordering::AcqRel) != quarter_turns {
-            (self.observer)(BackendSessionEvent::RotationChanged(next));
+        let next = frame_quarter_turns(&self.profile, display_degrees);
+        if self.rotation.swap(next, Ordering::AcqRel) != next {
+            (self.observer)(BackendSessionEvent::RotationChanged(rotation_of(next)));
         }
     }
 
@@ -634,25 +668,14 @@ impl CaptureShared {
             return Ok(());
         };
         session.repeat(&streams.request)?;
-        if trigger == FocusTrigger::Idle {
-            return Ok(());
-        }
-        controls::apply(
+        trigger_focus(
+            session,
             &streams.request,
             &self.profile,
             streams.format,
             &controls,
             trigger,
-        )?;
-        let triggered = session.capture_once(&streams.request);
-        controls::apply(
-            &streams.request,
-            &self.profile,
-            streams.format,
-            &controls,
-            FocusTrigger::Idle,
-        )?;
-        triggered
+        )
     }
 
     fn control<T: Send + 'static>(
@@ -681,10 +704,16 @@ impl CaptureShared {
         };
         if paused {
             session.stop_repeating();
-            Ok(())
-        } else {
-            session.repeat(&streams.request)
+            return Ok(());
         }
+        session.repeat(&streams.request)?;
+        hold_focus(
+            session,
+            &streams.request,
+            &self.profile,
+            streams.format,
+            &state.controls,
+        )
     }
 
     fn reconfigure(
@@ -704,17 +733,30 @@ impl CaptureShared {
             return Ok(effective);
         }
         if let Some(hardware) = state.hardware.as_mut() {
-            drop(hardware.streams.take());
+            hardware.release_streams();
         }
-        let rebuilt = match state.hardware.as_ref() {
-            Some(hardware) => Some(Streams::build(self, &hardware.device, &state)?),
-            None => None,
-        };
-        if let Some(hardware) = state.hardware.as_mut() {
-            hardware.streams = rebuilt;
+        let rebuilt = state
+            .hardware
+            .as_ref()
+            .map(|hardware| Streams::build(self, &hardware.device, &state))
+            .transpose();
+        match rebuilt {
+            Ok(streams) => {
+                if let Some(hardware) = state.hardware.as_mut() {
+                    hardware.streams = streams;
+                }
+                self.publish_link(&state);
+                Ok(effective)
+            }
+            Err(error) => {
+                self.linked_view.store(NO_VIEW, Ordering::Release);
+                let hardware = state.hardware.take();
+                drop(state);
+                drop(hardware);
+                (self.observer)(BackendSessionEvent::Error(error.clone()));
+                Err(error)
+            }
         }
-        self.publish_link(&state);
-        Ok(effective)
     }
 
     fn interrupt(self: &Arc<Self>, reason: InterruptionReason) {
@@ -761,9 +803,14 @@ impl CaptureShared {
                 drop(state);
                 (self.observer)(BackendSessionEvent::InterruptionEnded { reason });
             }
-            Err(error) if error.kind() == CameraErrorKind::Busy => {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    CameraErrorKind::Busy | CameraErrorKind::Denied
+                ) =>
+            {
                 log::info!(
-                    "nsh-camera-kit: camera {} is still in use: {error}",
+                    "nsh-camera-kit: camera {} is not free yet: {error}",
                     self.camera_id
                 );
             }
@@ -864,14 +911,8 @@ impl AndroidCapture {
             profile,
         });
         lock(&CAPTURES).insert(id, Arc::downgrade(&shared));
-        let initial = frame_rotation(&shared.profile, display::rotation_degrees());
         shared.rotation.store(
-            match initial {
-                Rotation::Clockwise90 => 1,
-                Rotation::Clockwise180 => 2,
-                Rotation::Clockwise270 => 3,
-                _ => 0,
-            },
+            frame_quarter_turns(&shared.profile, display::rotation_degrees()),
             Ordering::Release,
         );
         let rotated = Arc::downgrade(&shared);
@@ -977,7 +1018,7 @@ impl CaptureHandle for AndroidCapture {
 
     fn set_torch_level(&self, level: f64) -> BackendFuture<Result<f64, CameraError>> {
         self.shared.control(move |shared, state| {
-            if !shared.profile.has_flash || shared.profile.torch_strength_levels <= 1 {
+            if !shared.profile.supports_torch_level() {
                 return Err(unsupported("variable torch level"));
             }
             Ok((state.controls.set_torch_level(level), FocusTrigger::Idle))
@@ -986,19 +1027,15 @@ impl CaptureHandle for AndroidCapture {
 
     fn set_focus_mode(&self, mode: FocusMode) -> BackendFuture<Result<(), CameraError>> {
         self.shared.control(move |shared, state| {
-            let focuses = shared.profile.supports_auto_focus
-                || shared.profile.continuous_focus_mode != super::device::AF_MODE_OFF;
-            if !focuses {
-                return Ok(((), FocusTrigger::Idle));
+            if mode == FocusMode::Locked && !shared.profile.controls_focus() {
+                return Err(unsupported("focus lock"));
             }
-            let trigger = match mode {
-                FocusMode::Locked => FocusTrigger::Start,
-                _ => {
-                    state.controls.focus_point = None;
-                    FocusTrigger::Cancel
-                }
-            };
-            Ok(((), trigger))
+            state.controls.focus_locked = mode == FocusMode::Locked;
+            if state.controls.focus_locked {
+                return Ok(((), FocusTrigger::Start));
+            }
+            state.controls.focus_point = None;
+            Ok(((), FocusTrigger::Cancel))
         })
     }
 
@@ -1014,7 +1051,7 @@ impl CaptureHandle for AndroidCapture {
 
     fn focus_at(&self, point: NormalizedPoint) -> BackendFuture<Result<(), CameraError>> {
         self.shared.control(move |shared, state| {
-            if !shared.profile.supports_auto_focus || shared.profile.max_focus_regions == 0 {
+            if !shared.profile.supports_focus_point() {
                 return Err(unsupported("point-of-interest focus"));
             }
             state.controls.focus_point = Some(point);
@@ -1024,7 +1061,7 @@ impl CaptureHandle for AndroidCapture {
 
     fn expose_at(&self, point: NormalizedPoint) -> BackendFuture<Result<(), CameraError>> {
         self.shared.control(move |shared, state| {
-            if shared.profile.max_exposure_regions == 0 {
+            if !shared.profile.supports_exposure_point() {
                 return Err(unsupported("point-of-interest exposure"));
             }
             state.controls.exposure_point = Some(point);
@@ -1057,6 +1094,40 @@ impl CaptureHandle for AndroidCapture {
     }
 }
 
+fn trigger_focus(
+    session: &Session,
+    request: &CaptureRequest,
+    profile: &DeviceProfile,
+    format: CameraFormat,
+    controls: &Controls,
+    trigger: FocusTrigger,
+) -> Result<(), CameraError> {
+    if trigger == FocusTrigger::Idle || !profile.controls_focus() {
+        return Ok(());
+    }
+    controls::apply(request, profile, format, controls, trigger)?;
+    let triggered = session.capture_once(request);
+    controls::apply(request, profile, format, controls, FocusTrigger::Idle)?;
+    triggered
+}
+
+fn hold_focus(
+    session: &Session,
+    request: &CaptureRequest,
+    profile: &DeviceProfile,
+    format: CameraFormat,
+    controls: &Controls,
+) -> Result<(), CameraError> {
+    trigger_focus(
+        session,
+        request,
+        profile,
+        format,
+        controls,
+        controls.held_focus_trigger(),
+    )
+}
+
 fn unsupported(control: &str) -> CameraError {
     CameraError::new(
         CameraErrorKind::Unsupported,
@@ -1064,16 +1135,20 @@ fn unsupported(control: &str) -> CameraError {
     )
 }
 
-pub(crate) fn frame_rotation(profile: &DeviceProfile, display_degrees: i32) -> Rotation {
+fn frame_quarter_turns(profile: &DeviceProfile, display_degrees: i32) -> u8 {
     let degrees = if profile.facing == CameraFacing::Front {
         profile.sensor_orientation + display_degrees
     } else {
         profile.sensor_orientation - display_degrees
     };
-    match degrees.rem_euclid(360) {
-        90 => Rotation::Clockwise90,
-        180 => Rotation::Clockwise180,
-        270 => Rotation::Clockwise270,
+    (degrees.rem_euclid(360) / 90) as u8
+}
+
+fn rotation_of(quarter_turns: u8) -> Rotation {
+    match quarter_turns {
+        1 => Rotation::Clockwise90,
+        2 => Rotation::Clockwise180,
+        3 => Rotation::Clockwise270,
         _ => Rotation::Upright,
     }
 }

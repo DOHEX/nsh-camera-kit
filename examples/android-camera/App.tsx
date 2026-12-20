@@ -1,4 +1,4 @@
-import { mount, signal, Text, View } from "nsh";
+import { cleanup, mount, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import {
   Camera,
@@ -91,13 +91,14 @@ function App() {
   void Camera.available().then((value) => available.set(String(value)));
   void Camera.devices().then((list) => devices.set(summarizeDevices(list)));
 
-  setInterval(() => {
+  const refresh = setInterval(() => {
     frames.set(Probe.frames());
     const ids = Probe.openCameras();
     openCameras.set(ids.length === 0 ? "none" : ids.join(","));
     void Camera.authorization().then((value) => authorization.set(value));
     void Probe.previews().then((samples) => previews.set(samples));
   }, REFRESH_MS);
+  cleanup(() => clearInterval(refresh));
 
   const run = (tag: string, task: () => Promise<unknown>) => {
     const settle = (result: string) => {

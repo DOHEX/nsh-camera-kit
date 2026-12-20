@@ -385,26 +385,36 @@ impl CameraViewComponent {
         })
     }
 
-    fn detach(&self, env: &mut JNIEnv<'_>) -> JniResult<()> {
-        env.call_method(
-            &self.shared.texture_view,
-            "setSurfaceTextureListener",
-            "(Landroid/view/TextureView$SurfaceTextureListener;)V",
-            &[JValue::Object(&JObject::null())],
-        )?;
-        env.call_method(
-            &self.shared.texture_view,
-            "removeOnLayoutChangeListener",
-            "(Landroid/view/View$OnLayoutChangeListener;)V",
-            &[JValue::Object(self.layout_listener.as_obj())],
-        )?;
-        env.call_method(
-            &self.shared.texture_view,
-            "removeCallbacks",
-            "(Ljava/lang/Runnable;)Z",
-            &[JValue::Object(self.relayout.as_obj())],
-        )?;
-        Ok(())
+    fn detach(&self, env: &mut JNIEnv<'_>) {
+        let null = JObject::null();
+        let detachments = [
+            (
+                "setSurfaceTextureListener",
+                "(Landroid/view/TextureView$SurfaceTextureListener;)V",
+                &null,
+            ),
+            (
+                "removeOnLayoutChangeListener",
+                "(Landroid/view/View$OnLayoutChangeListener;)V",
+                self.layout_listener.as_obj(),
+            ),
+            (
+                "removeCallbacks",
+                "(Ljava/lang/Runnable;)Z",
+                self.relayout.as_obj(),
+            ),
+        ];
+        for (method, signature, argument) in detachments {
+            let detached = env.call_method(
+                &self.shared.texture_view,
+                method,
+                signature,
+                &[JValue::Object(argument)],
+            );
+            if let Err(error) = detached {
+                log::warn!("nsh-camera-kit: TextureView.{method} failed while detaching: {error}");
+            }
+        }
     }
 }
 
@@ -482,9 +492,7 @@ impl NativeComponent for CameraViewComponent {
     }
 
     fn destroy(&mut self, env: &mut JNIEnv<'_>) {
-        if let Err(error) = self.detach(env) {
-            log::warn!("nsh-camera-kit: the CameraView listeners were not detached: {error}");
-        }
+        self.detach(env);
         let view_id = {
             let mut state = self.shared.lock();
             state.destroyed = true;
