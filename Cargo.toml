@@ -35,18 +35,11 @@ libc = "0.2"
 log = "0.4"
 zune-jpeg = "0.5"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "0.10", default-features = false }
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 block2 = "0.6"
 dispatch2 = "0.3"
 log = "0.4"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "NSResponder",
-    "NSView",
-    "objc2-core-foundation",
-    "objc2-quartz-core",
-] }
 objc2-av-foundation = { version = "0.3", default-features = false, features = [
     "AVAnimation",
     "AVCaptureDevice",
@@ -101,6 +94,37 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
     "objc2-core-foundation",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "0.10", default-features = false }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "NSResponder",
+    "NSView",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+nsh-platform-ios = { version = "0.10", default-features = false }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "NSProcessInfo",
+    "NSSet",
+] }
+objc2-ui-kit = { version = "0.3", default-features = false, features = [
+    "UIApplication",
+    "UIDevice",
+    "UIEvent",
+    "UIOrientation",
+    "UIResponder",
+    "UIScene",
+    "UISceneDefinitions",
+    "UIView",
+    "UIWindow",
+    "UIWindowScene",
+    "UIWindowSceneGeometry",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
+
 [dev-dependencies]
 nsh-core = { version = "0.10", features = ["declarations"] }
 nsh-engine = { version = "0.10", default-features = false }
@@ -114,6 +138,9 @@ targets = ["x86_64-unknown-linux-gnu"]
 [package.metadata.nsh.android]
 permissions = ["CAMERA"]
 libraries = ["android/nsh-camera-kit.aar"]
+
+[package.metadata.nsh.ios.infoPlist]
+NSCameraUsageDescription = "This app uses the camera for live preview and capture."
 
 [package.metadata.nsh.macos.infoPlist]
 NSCameraUsageDescription = "This app uses the camera for live preview and capture."

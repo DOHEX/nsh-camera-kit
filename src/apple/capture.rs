@@ -10,6 +10,8 @@ use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::sel;
+#[cfg(target_os = "ios")]
+use objc2_av_foundation::AVCaptureSessionInterruptionReasonKey;
 use objc2_av_foundation::{
     AVCaptureDevice, AVCaptureDeviceFormat, AVCaptureDeviceInput, AVCaptureExposureMode,
     AVCaptureFocusMode, AVCaptureSession, AVCaptureSessionErrorKey,
@@ -24,6 +26,8 @@ use objc2_foundation::{
     NSDictionary, NSError, NSNotification, NSNotificationCenter, NSNumber, NSString,
 };
 
+#[cfg(target_os = "ios")]
+use super::discovery::device_facing;
 use super::discovery::{
     device_exposure_bias_range, device_zoom_bounds, find_device_by_id, read_raw_formats,
     supported_stabilization_modes,
@@ -33,17 +37,26 @@ use super::frames::{
     rotation_to_u8,
 };
 use super::mapping::{
-    TorchLevelCommand, choose_output_fourcc, fps_to_frame_duration, map_av_error_kind,
-    map_interruption_reason, resolve_stabilization, resolve_torch_level, select_raw_format,
+    ApplePlatformPolicy, TorchLevelCommand, choose_output_fourcc, fps_to_frame_duration,
+    map_av_error_kind, map_interruption_reason, resolve_stabilization, resolve_torch_level,
+    select_raw_format,
 };
+#[cfg(target_os = "ios")]
+use super::mapping::{frame_rotation_for_preview_angle, ios_video_rotation_angle};
+#[cfg(target_os = "ios")]
+use super::preview_registry::SendDevice;
 use super::preview_registry::{self, PreviewBinding, SendSession};
 use super::worker::Worker;
+#[cfg(target_os = "ios")]
+use crate::backend::BackendSubscription;
 use crate::backend::{
     AttachedPreviews, BackendFuture, BackendSessionEvent, CaptureHandle, CaptureStartRequest,
     FrameSink, PreferredPixelFormat, PreviewViewId, SessionEventObserver,
 };
 use crate::error::{CameraError, CameraErrorKind};
 use crate::frame::{PixelFormatKind, Rotation};
+#[cfg(target_os = "ios")]
+use crate::types::CameraFacing;
 use crate::types::{
     CameraFormat, ExposureMode, FocusMode, InterruptionReason, NormalizedPoint, StabilizationMode,
     TorchMode,
@@ -61,6 +74,10 @@ struct SessionHardware {
     delegate: Retained<SampleBufferDelegate>,
     _sample_queue: DispatchRetained<DispatchQueue>,
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    #[cfg(target_os = "ios")]
+    facing: CameraFacing,
+    #[cfg(target_os = "ios")]
+    _orientation_subscription: BackendSubscription,
 }
 
 // SAFETY: `SessionHardware` is only accessed while serialized by `CaptureState`'s mutex on the capture worker thread.
@@ -71,6 +88,7 @@ struct CaptureState {
     stopped: bool,
     effective_stabilization: StabilizationMode,
     last_interruption_reason: InterruptionReason,
+    pending_interruption: Option<InterruptionReason>,
 }
 
 impl CaptureState {
@@ -98,6 +116,8 @@ struct CaptureShared {
     preferred_pixel_format: Arc<PreferredPixelFormat>,
     paused: Arc<AtomicBool>,
     rotation: Arc<AtomicU8>,
+    #[cfg(target_os = "ios")]
+    output_rotation_bits: AtomicU64,
     applied_preference: Arc<AtomicU8>,
     configured_fourcc: Arc<AtomicU32>,
     state: Mutex<CaptureState>,
@@ -109,6 +129,7 @@ pub(crate) struct AppleCapture {
 
 impl AppleCapture {
     pub(crate) fn start(
+        policy: ApplePlatformPolicy,
         request: CaptureStartRequest,
         observer: SessionEventObserver,
         frames: FrameSink,
@@ -126,6 +147,8 @@ impl AppleCapture {
             preferred_pixel_format: request.pixel_format.clone(),
             paused: Arc::new(AtomicBool::new(false)),
             rotation: Arc::new(AtomicU8::new(rotation_to_u8(Rotation::Upright))),
+            #[cfg(target_os = "ios")]
+            output_rotation_bits: AtomicU64::new(0.0_f64.to_bits()),
             applied_preference: Arc::new(AtomicU8::new(initial_preference)),
             configured_fourcc: Arc::new(AtomicU32::new(0)),
             state: Mutex::new(CaptureState {
@@ -133,6 +156,7 @@ impl AppleCapture {
                 stopped: false,
                 effective_stabilization: StabilizationMode::Off,
                 last_interruption_reason: InterruptionReason::Unknown,
+                pending_interruption: None,
             }),
         });
         let opening = shared.clone();
@@ -140,7 +164,7 @@ impl AppleCapture {
             shared: shared.clone(),
         });
         shared.worker.run(move || {
-            opening.open(request, frames)?;
+            opening.open(policy, request, frames)?;
             Ok(handle as Arc<dyn CaptureHandle>)
         })
     }
@@ -153,11 +177,24 @@ impl CaptureShared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    #[cfg(target_os = "ios")]
+    fn update_preview_angle(&self, preview_angle_degrees: f64) {
+        let output_rotation = f64::from_bits(self.output_rotation_bits.load(Ordering::Acquire));
+        let next = frame_rotation_for_preview_angle(preview_angle_degrees, output_rotation);
+        let encoded = rotation_to_u8(next);
+        if self.rotation.swap(encoded, Ordering::AcqRel) != encoded {
+            (self.observer)(BackendSessionEvent::RotationChanged(next));
+        }
+    }
+
     fn open(
         self: &Arc<Self>,
+        policy: ApplePlatformPolicy,
         request: CaptureStartRequest,
         frames: FrameSink,
     ) -> Result<(), CameraError> {
+        #[cfg(not(target_os = "ios"))]
+        let _ = policy;
         let device = find_device_by_id(&request.device_id).ok_or_else(|| {
             CameraError::new(
                 CameraErrorKind::DeviceNotFound,
@@ -231,6 +268,13 @@ impl CaptureShared {
             // SAFETY: `canAddOutput` returned true above while inside `beginConfiguration`.
             unsafe { session.addOutput(&output) };
 
+            #[cfg(target_os = "ios")]
+            {
+                let output_rotation = configure_video_data_connection(&output);
+                self.output_rotation_bits
+                    .store(output_rotation.to_bits(), Ordering::Release);
+            }
+
             apply_device_format_and_fps(&device, request.format, request.fps)?;
             Ok(apply_stabilization(&device, &output, request.stabilization))
         })();
@@ -247,6 +291,34 @@ impl CaptureShared {
             }
         };
 
+        #[cfg(target_os = "ios")]
+        let facing = device_facing(policy, &device);
+        #[cfg(target_os = "ios")]
+        let output_rotation_degrees =
+            f64::from_bits(self.output_rotation_bits.load(Ordering::Acquire));
+        #[cfg(target_os = "ios")]
+        {
+            let initial_interface = crate::ios::orientation::current();
+            let initial_rotation = frame_rotation_for_preview_angle(
+                f64::from(ios_video_rotation_angle(initial_interface, facing)),
+                output_rotation_degrees,
+            );
+            self.rotation
+                .store(rotation_to_u8(initial_rotation), Ordering::Release);
+        }
+        #[cfg(target_os = "ios")]
+        let orientation_subscription = {
+            let weak_capture = Arc::downgrade(self);
+            crate::ios::orientation::watch(move |next_interface| {
+                if let Some(capture) = weak_capture.upgrade() {
+                    capture.update_preview_angle(f64::from(ios_video_rotation_angle(
+                        next_interface,
+                        facing,
+                    )));
+                }
+            })
+        };
+
         let observers = self.install_session_observers(&session);
 
         // SAFETY: `session` is fully configured and started off the main thread.
@@ -261,6 +333,8 @@ impl CaptureShared {
         }
 
         let send_session = SendSession::new(session.clone());
+        #[cfg(target_os = "ios")]
+        let preview_device = SendDevice::new(device.clone());
         {
             let mut state = self.lock();
             if state.stopped {
@@ -280,9 +354,17 @@ impl CaptureShared {
                 delegate,
                 _sample_queue: sample_queue,
                 observers,
+                #[cfg(target_os = "ios")]
+                facing,
+                #[cfg(target_os = "ios")]
+                _orientation_subscription: orientation_subscription,
             });
         }
-        self.sync_previews_with(Some(send_session));
+        self.sync_previews_with(
+            Some(send_session),
+            #[cfg(target_os = "ios")]
+            Some((preview_device, facing)),
+        );
         Ok(())
     }
 
@@ -315,8 +397,19 @@ impl CaptureShared {
                 // SAFETY: `notification` is a valid non-null `NSNotification` delivered by `NSNotificationCenter`.
                 let notification = unsafe { notification.as_ref() };
                 let reason = extract_interruption_reason(notification);
-                capture.lock().last_interruption_reason = reason;
-                (capture.observer)(BackendSessionEvent::Interrupted { reason });
+                let active = {
+                    let mut state = capture.lock();
+                    state.last_interruption_reason = reason;
+                    if state.hardware.is_some() {
+                        true
+                    } else {
+                        state.pending_interruption = Some(reason);
+                        false
+                    }
+                };
+                if active {
+                    (capture.observer)(BackendSessionEvent::Interrupted { reason });
+                }
             }));
         });
 
@@ -326,8 +419,37 @@ impl CaptureShared {
                 let Some(capture) = weak_end.upgrade() else {
                     return;
                 };
-                let reason = capture.lock().last_interruption_reason;
-                (capture.observer)(BackendSessionEvent::InterruptionEnded { reason });
+                let (active, reason) = {
+                    let mut state = capture.lock();
+                    state.pending_interruption = None;
+                    (
+                        !state.stopped && state.hardware.is_some(),
+                        state.last_interruption_reason,
+                    )
+                };
+                if active {
+                    let resuming = capture.clone();
+                    capture.worker.post(move || {
+                        let still_active = {
+                            let state = resuming.lock();
+                            if state.stopped {
+                                false
+                            } else if let Some(hardware) = &state.hardware {
+                                // SAFETY: `session` is live and `startRunning` executes on the capture worker thread.
+                                if !unsafe { hardware.session.isRunning() } {
+                                    // SAFETY: `session` is live and `startRunning` executes on the capture worker thread.
+                                    unsafe { hardware.session.startRunning() };
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if still_active {
+                            (resuming.observer)(BackendSessionEvent::InterruptionEnded { reason });
+                        }
+                    });
+                }
             }));
         });
 
@@ -361,13 +483,36 @@ impl CaptureShared {
         vec![err_token, int_token, end_token]
     }
 
-    fn sync_previews_with(&self, session: Option<SendSession>) {
+    fn sync_previews_with(
+        self: &Arc<Self>,
+        session: Option<SendSession>,
+        #[cfg(target_os = "ios")] device_info: Option<(SendDevice, CameraFacing)>,
+    ) {
         let view_ids: Vec<PreviewViewId> = self
             .previews
             .snapshot()
             .into_iter()
             .map(|entry| entry.view_id)
             .collect();
+        #[cfg(target_os = "ios")]
+        let binding = match (session, device_info) {
+            (Some(session), Some((device, facing))) => {
+                let weak_capture = Arc::downgrade(self);
+                Some(PreviewBinding {
+                    session,
+                    paused: self.paused.load(Ordering::Acquire),
+                    device,
+                    facing,
+                    on_preview_angle: Arc::new(move |angle| {
+                        if let Some(capture) = weak_capture.upgrade() {
+                            capture.update_preview_angle(angle);
+                        }
+                    }),
+                })
+            }
+            _ => None,
+        };
+        #[cfg(not(target_os = "ios"))]
         let binding = session.map(|session| PreviewBinding {
             session,
             paused: self.paused.load(Ordering::Acquire),
@@ -375,19 +520,33 @@ impl CaptureShared {
         preview_registry::sync_capture_views(self.id, &view_ids, binding);
     }
 
-    fn sync_previews(&self) {
-        let session = {
+    fn sync_previews(self: &Arc<Self>) {
+        let (session, device_info) = {
             let state = self.lock();
             if state.stopped {
-                None
+                (None, None)
             } else {
-                state
+                let session = state
                     .hardware
                     .as_ref()
-                    .map(|hardware| SendSession::new(hardware.session.clone()))
+                    .map(|hardware| SendSession::new(hardware.session.clone()));
+                #[cfg(target_os = "ios")]
+                let device_info = state
+                    .hardware
+                    .as_ref()
+                    .map(|hardware| (SendDevice::new(hardware.device.clone()), hardware.facing));
+                #[cfg(not(target_os = "ios"))]
+                let device_info: Option<()> = None;
+                (session, device_info)
             }
         };
-        self.sync_previews_with(session);
+        #[cfg(not(target_os = "ios"))]
+        let _ = device_info;
+        self.sync_previews_with(
+            session,
+            #[cfg(target_os = "ios")]
+            device_info,
+        );
     }
 
     fn update_pixel_format(&self, preferred: Option<PixelFormatKind>) {
@@ -539,6 +698,23 @@ impl CaptureHandle for AppleCapture {
     }
 
     fn on_previews_changed(&self) {
+        let pending = {
+            let mut state = self.shared.lock();
+            let reason = state.pending_interruption.take();
+            reason.filter(|_| {
+                if state.stopped {
+                    return false;
+                }
+                let Some(hardware) = state.hardware.as_ref() else {
+                    return false;
+                };
+                // SAFETY: `session` is live while held inside `SessionHardware`.
+                unsafe { hardware.session.isInterrupted() }
+            })
+        };
+        if let Some(reason) = pending {
+            (self.shared.observer)(BackendSessionEvent::Interrupted { reason });
+        }
         self.shared.sync_previews();
     }
 
@@ -938,12 +1114,55 @@ fn extract_runtime_error(notification: &NSNotification) -> CameraError {
     CameraError::new(CameraErrorKind::Io, "AVCaptureSession runtime error")
 }
 
+#[cfg(target_os = "ios")]
+fn configure_video_data_connection(output: &AVCaptureVideoDataOutput) -> f64 {
+    // SAFETY: `AVMediaTypeVideo` is an immutable framework constant.
+    let Some(media_type) = (unsafe { AVMediaTypeVideo }) else {
+        return 0.0;
+    };
+    // SAFETY: `output` is live and `media_type` is a valid `AVMediaType`.
+    let Some(connection) = (unsafe { output.connectionWithMediaType(media_type) }) else {
+        return 0.0;
+    };
+    // SAFETY: `connection` is a live retained `AVCaptureConnection`.
+    if unsafe { connection.isVideoMirroringSupported() } {
+        // SAFETY: `connection` is live and supports mirroring configuration.
+        unsafe {
+            connection.setAutomaticallyAdjustsVideoMirroring(false);
+            connection.setVideoMirrored(false);
+        }
+    }
+    if connection.respondsToSelector(sel!(isVideoRotationAngleSupported:))
+        && connection.respondsToSelector(sel!(setVideoRotationAngle:))
+        && connection.respondsToSelector(sel!(videoRotationAngle))
+    {
+        // SAFETY: selector availability was verified above.
+        if unsafe { connection.isVideoRotationAngleSupported(0.0) } {
+            // SAFETY: `0.0` was verified supported above.
+            unsafe { connection.setVideoRotationAngle(0.0) };
+        }
+        // SAFETY: selector availability was verified above.
+        let angle = unsafe { connection.videoRotationAngle() };
+        return if angle.is_finite() { angle } else { 0.0 };
+    }
+    0.0
+}
+
 fn extract_interruption_reason(notification: &NSNotification) -> InterruptionReason {
     let Some(user_info) = notification.userInfo() else {
         return InterruptionReason::Unknown;
     };
-    let key = NSString::from_str("AVCaptureSessionInterruptionReasonKey");
-    let Some(raw) = user_info.objectForKey(&key) else {
+    #[cfg(target_os = "ios")]
+    // SAFETY: `AVCaptureSessionInterruptionReasonKey` is a static framework key on iOS.
+    let key: &NSString = unsafe { AVCaptureSessionInterruptionReasonKey };
+    #[cfg(target_os = "ios")]
+    let raw = user_info.objectForKey(key);
+    #[cfg(not(target_os = "ios"))]
+    let raw = {
+        let key = NSString::from_str("AVCaptureSessionInterruptionReasonKey");
+        user_info.objectForKey(&key)
+    };
+    let Some(raw) = raw else {
         return InterruptionReason::Unknown;
     };
     raw.downcast::<NSNumber>()

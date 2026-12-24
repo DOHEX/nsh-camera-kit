@@ -33,7 +33,7 @@ impl PreviewViewId {
         self.0
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux", test))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", test))]
     pub(crate) const fn from_raw(raw: u64) -> Self {
         Self(raw)
     }
@@ -298,6 +298,15 @@ fn platform_backend() -> Arc<dyn CameraBackend> {
     PLATFORM.get_or_init(crate::android::backend).clone()
 }
 
+#[cfg(target_os = "ios")]
+fn platform_backend() -> Arc<dyn CameraBackend> {
+    if matches!(try_os(), Some(os) if os != Os::Ios) || crate::ios::is_unavailable_runtime() {
+        return unavailable_backend();
+    }
+    static PLATFORM: OnceLock<Arc<dyn CameraBackend>> = OnceLock::new();
+    PLATFORM.get_or_init(crate::ios::backend).clone()
+}
+
 #[cfg(target_os = "linux")]
 fn platform_backend() -> Arc<dyn CameraBackend> {
     if matches!(try_os(), Some(os) if os != Os::Linux) {
@@ -316,7 +325,12 @@ fn platform_backend() -> Arc<dyn CameraBackend> {
     PLATFORM.get_or_init(crate::macos::backend).clone()
 }
 
-#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "macos"
+)))]
 fn platform_backend() -> Arc<dyn CameraBackend> {
     unavailable_backend()
 }

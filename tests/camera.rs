@@ -250,6 +250,21 @@ fn crate_metadata_declares_macos_camera_usage_description_and_entitlement() {
 }
 
 #[test]
+fn crate_metadata_declares_ios_camera_usage_description() {
+    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("Cargo.toml is readable");
+    let section_header = "[package.metadata.nsh.ios.infoPlist]";
+    let (_, after_header) = manifest
+        .split_once(section_header)
+        .expect("Cargo.toml must declare [package.metadata.nsh.ios.infoPlist]");
+    let section_body = after_header.split("\n[").next().unwrap_or(after_header);
+    assert!(
+        section_body.contains("NSCameraUsageDescription = "),
+        "Cargo.toml [package.metadata.nsh.ios.infoPlist] must declare default NSCameraUsageDescription"
+    );
+}
+
+#[test]
 fn error_code_constants_and_camera_error_map_to_spec_codes() {
     assert_eq!(EACCES, "EACCES");
     assert_eq!(EBUSY, "EBUSY");

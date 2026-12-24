@@ -2,11 +2,17 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use objc2::rc::Retained;
+#[cfg(target_os = "ios")]
+use objc2_av_foundation::AVCaptureDevice;
 use objc2_av_foundation::AVCaptureSession;
 
 use crate::backend::PreviewViewId;
+#[cfg(target_os = "ios")]
+use crate::types::CameraFacing;
 
 type ViewBindingNotifier = Arc<dyn Fn() + Send + Sync>;
+#[cfg(target_os = "ios")]
+pub(crate) type PreviewAngleCallback = Arc<dyn Fn(f64) + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct SendSession(Retained<AVCaptureSession>);
@@ -30,15 +36,55 @@ unsafe impl Send for SendSession {}
 // SAFETY: `AVCaptureSession` operations used through shared references are synchronized by AVFoundation.
 unsafe impl Sync for SendSession {}
 
+#[cfg(target_os = "ios")]
+#[derive(Clone)]
+pub(crate) struct SendDevice(Retained<AVCaptureDevice>);
+
+#[cfg(target_os = "ios")]
+impl SendDevice {
+    pub(crate) fn new(device: Retained<AVCaptureDevice>) -> Self {
+        Self(device)
+    }
+
+    pub(crate) fn as_device(&self) -> &AVCaptureDevice {
+        &self.0
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Retained::as_ptr(&self.0) == Retained::as_ptr(&other.0)
+    }
+}
+
+// SAFETY: `AVCaptureDevice` is thread-safe for reference counting and read-only observation via `AVCaptureDeviceRotationCoordinator`.
+#[cfg(target_os = "ios")]
+unsafe impl Send for SendDevice {}
+// SAFETY: `AVCaptureDevice` operations used through shared references are synchronized by AVFoundation.
+#[cfg(target_os = "ios")]
+unsafe impl Sync for SendDevice {}
+
 #[derive(Clone)]
 pub(crate) struct PreviewBinding {
     pub(crate) session: SendSession,
     pub(crate) paused: bool,
+    #[cfg(target_os = "ios")]
+    pub(crate) device: SendDevice,
+    #[cfg(target_os = "ios")]
+    pub(crate) facing: CameraFacing,
+    #[cfg(target_os = "ios")]
+    pub(crate) on_preview_angle: PreviewAngleCallback,
 }
 
 impl PreviewBinding {
     pub(crate) fn same_binding(&self, other: &Self) -> bool {
-        self.paused == other.paused && self.session.ptr_eq(&other.session)
+        let base = self.paused == other.paused && self.session.ptr_eq(&other.session);
+        #[cfg(target_os = "ios")]
+        {
+            base && self.device.ptr_eq(&other.device) && self.facing == other.facing
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            base
+        }
     }
 }
 

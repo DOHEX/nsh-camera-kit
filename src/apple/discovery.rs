@@ -9,10 +9,8 @@ use objc2::sel;
 use objc2_av_foundation::{
     AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceFormat,
     AVCaptureDevicePosition, AVCaptureDeviceType, AVCaptureDeviceTypeBuiltInWideAngleCamera,
-    AVCaptureDeviceTypeContinuityCamera, AVCaptureDeviceTypeDeskViewCamera,
-    AVCaptureDeviceTypeExternal, AVCaptureDeviceWasConnectedNotification,
-    AVCaptureDeviceWasDisconnectedNotification, AVCaptureTorchMode,
-    AVCaptureVideoStabilizationMode, AVMediaTypeVideo,
+    AVCaptureDeviceWasConnectedNotification, AVCaptureDeviceWasDisconnectedNotification,
+    AVCaptureTorchMode, AVCaptureVideoStabilizationMode, AVMediaTypeVideo,
 };
 use objc2_core_media::CMVideoFormatDescriptionGetDimensions;
 use objc2_foundation::{NSArray, NSNotification, NSNotificationCenter, NSString};
@@ -279,6 +277,10 @@ fn discovery_device_types(_policy: ApplePlatformPolicy) -> Retained<NSArray<AVCa
 
 #[cfg(target_os = "macos")]
 fn discovery_device_types(_policy: ApplePlatformPolicy) -> Retained<NSArray<AVCaptureDeviceType>> {
+    use objc2_av_foundation::{
+        AVCaptureDeviceTypeContinuityCamera, AVCaptureDeviceTypeDeskViewCamera,
+        AVCaptureDeviceTypeExternal,
+    };
     // SAFETY: macOS AVFoundation device type constants live for the process lifetime.
     let types = unsafe {
         [
@@ -301,6 +303,17 @@ fn classify_position(position: AVCaptureDevicePosition) -> ApplePosition {
         AVCaptureDevicePosition::Front => ApplePosition::Front,
         _ => ApplePosition::Unspecified,
     }
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn device_facing(
+    policy: ApplePlatformPolicy,
+    device: &AVCaptureDevice,
+) -> crate::types::CameraFacing {
+    // SAFETY: `deviceType` and `position` are immutable descriptors on `AVCaptureDevice`.
+    let (device_type, position) = unsafe { (device.deviceType(), device.position()) };
+    let kind = classify_device_type(&device_type);
+    classify_device(policy, kind, classify_position(position)).0
 }
 
 fn describe_device(

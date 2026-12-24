@@ -20,6 +20,10 @@ Walking skeleton for NSH `0.10.x`:
 - Captures on macOS in pure Rust through a shared `objc2-*` AVFoundation core (`CVPixelBuffer`
   `NV12`/`BGRA` zero-copy frame lending, hotplug observation, explicit `NSCameraUsageDescription`
   checks) and previews `CameraView` via `NSView` + `AVCaptureVideoPreviewLayer`.
+- Captures on iOS on top of the shared AVFoundation core with `UIView` +
+  `AVCaptureVideoPreviewLayer` preview, automatic orientation tracking, logical multi-cam rear
+  defaults, interruption handling, graceful Simulator/Mac Catalyst unavailability, and default
+  `ios.infoPlist` `NSCameraUsageDescription` metadata.
 - Degrades deterministically on unsupported targets (Web, GPUI, TUI, and unconfigured
   headless runs), resolving `Camera.available()` to `false` without panicking.
 
