@@ -12,6 +12,8 @@ mod fake;
 mod format;
 mod frame;
 mod geometry;
+#[cfg(any(target_os = "linux", test))]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod session;
@@ -55,6 +57,11 @@ fn native(registry: &mut Registry) {
 #[native_components(android)]
 fn android_components(components: &nsh::Components) {
     android::register(components);
+}
+
+#[native_components(linux)]
+fn linux_components(components: &nsh_platform_linux::Components) {
+    linux::register(components);
 }
 
 #[native_components(macos)]

@@ -34,7 +34,7 @@ fn block_on_ready<F: Future>(future: F) -> F::Output {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn available_returns_false_outside_engine() {
     assert!(!block_on_ready(Camera::available()));
@@ -47,6 +47,98 @@ fn available_returns_false_outside_engine() {
         block_on_ready(Camera::request_authorization()),
         Authorization::Unavailable
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_v4l2_backend_discovers_devices_and_handles_capture_and_ebusy() {
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    let devices = block_on_ready(Camera::devices());
+    let available = block_on_ready(Camera::available());
+    let auth = block_on_ready(Camera::authorization());
+    assert!(matches!(
+        auth,
+        Authorization::Granted | Authorization::Denied
+    ));
+    assert_eq!(
+        available,
+        !devices.is_empty() || auth == Authorization::Denied
+    );
+    assert_eq!(block_on_ready(Camera::request_authorization()), auth);
+
+    for device in &devices {
+        assert!(!device.id.is_empty());
+        assert!(!device.label.is_empty());
+        assert!(!device.formats.is_empty());
+        for format in &device.formats {
+            assert!(format.width > 0);
+            assert!(format.height > 0);
+            assert!(format.min_fps > 0.0 && format.max_fps >= format.min_fps);
+        }
+    }
+
+    let subscription = Camera::on_devices_change(|_| {});
+    subscription.unsubscribe();
+
+    let missing = nsh_camera_kit::CameraSession::new(
+        nsh_camera_kit::CameraSessionConfig::new().with_device_id("v4l2:nonexistent-device-id"),
+    );
+    let missing_err = block_on_ready(missing.start()).unwrap_err();
+    if available && auth == Authorization::Granted {
+        assert_eq!(missing_err.kind(), CameraErrorKind::DeviceNotFound);
+        assert_eq!(missing_err.code(), ENOENT);
+    } else if !available {
+        assert_eq!(missing_err.kind(), CameraErrorKind::Unavailable);
+        assert_eq!(missing_err.code(), ERR_FEATURE_UNAVAILABLE_ON_PLATFORM);
+    }
+
+    if let Some(first) = devices.first()
+        && auth == Authorization::Granted
+    {
+        let session = nsh_camera_kit::CameraSession::new(
+            nsh_camera_kit::CameraSessionConfig::new().with_device_id(first.id.clone()),
+        );
+        let seen = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let seen_cb = seen.clone();
+        let _frame_sub = session.on_frame(move |frame| {
+            assert!(frame.width() > 0 && frame.height() > 0);
+            let mut count = seen_cb.0.lock().unwrap();
+            *count += 1;
+            seen_cb.1.notify_all();
+        });
+
+        match block_on_ready(session.start()) {
+            Ok(()) => {
+                let competing = nsh_camera_kit::CameraSession::new(
+                    nsh_camera_kit::CameraSessionConfig::new().with_device_id(first.id.clone()),
+                );
+                let busy = block_on_ready(competing.start()).unwrap_err();
+                assert_eq!(busy.kind(), CameraErrorKind::Busy);
+                assert_eq!(busy.code(), EBUSY);
+
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let mut count = seen.0.lock().unwrap();
+                while *count == 0 {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (next, _) = seen.1.wait_timeout(count, remaining).unwrap();
+                    count = next;
+                }
+                assert!(*count > 0, "expected at least one real V4L2 frame");
+                drop(count);
+
+                block_on_ready(session.pause()).unwrap();
+                block_on_ready(session.stop()).unwrap();
+            }
+            Err(error) => {
+                assert_eq!(error.code(), EBUSY);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -109,11 +201,13 @@ fn available_resolves_false_on_unsupported_and_unconfigured_headless_targets() -
             os: Os::Windows,
             ..Environment::default()
         },
-        Environment {
+    ];
+    if !cfg!(target_os = "linux") {
+        environments.push(Environment {
             os: Os::Linux,
             ..Environment::default()
-        },
-    ];
+        });
+    }
     if !cfg!(target_os = "macos") {
         environments.push(Environment {
             os: Os::MacOs,

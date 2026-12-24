@@ -29,6 +29,12 @@ ndk-context = "0.1"
 ndk-sys = { version = "0.6", features = ["media", "nativewindow"] }
 log = "0.4"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "0.10", default-features = false }
+libc = "0.2"
+log = "0.4"
+zune-jpeg = "0.5"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-platform-macos = { version = "0.10", default-features = false }
 block2 = "0.6"
