@@ -29,6 +29,72 @@ ndk-context = "0.1"
 ndk-sys = { version = "0.6", features = ["media", "nativewindow"] }
 log = "0.4"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "0.10", default-features = false }
+block2 = "0.6"
+dispatch2 = "0.3"
+log = "0.4"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "NSResponder",
+    "NSView",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = [
+    "AVAnimation",
+    "AVCaptureDevice",
+    "AVCaptureInput",
+    "AVCaptureOutputBase",
+    "AVCaptureSession",
+    "AVCaptureVideoDataOutput",
+    "AVCaptureVideoPreviewLayer",
+    "AVMediaFormat",
+    "block2",
+    "dispatch2",
+    "objc2-core-foundation",
+    "objc2-core-media",
+    "objc2-core-video",
+    "objc2-quartz-core",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "CFCGTypes",
+    "CFString",
+] }
+objc2-core-media = { version = "0.3", default-features = false, features = [
+    "CMFormatDescription",
+    "CMSampleBuffer",
+    "CMTime",
+    "objc2",
+    "objc2-core-video",
+] }
+objc2-core-video = { version = "0.3", default-features = false, features = [
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVReturn",
+    "objc2",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "NSArray",
+    "NSBundle",
+    "NSDictionary",
+    "NSError",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSString",
+    "NSValue",
+    "block2",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "CALayer",
+    "CATransaction",
+    "CATransform3D",
+    "objc2-core-foundation",
+] }
+
 [dev-dependencies]
 nsh-core = { version = "0.10", features = ["declarations"] }
 nsh-engine = { version = "0.10", default-features = false }
@@ -42,3 +108,9 @@ targets = ["x86_64-unknown-linux-gnu"]
 [package.metadata.nsh.android]
 permissions = ["CAMERA"]
 libraries = ["android/nsh-camera-kit.aar"]
+
+[package.metadata.nsh.macos.infoPlist]
+NSCameraUsageDescription = "This app uses the camera for live preview and capture."
+
+[package.metadata.nsh.macos.entitlements]
+"com.apple.security.device.camera" = true
