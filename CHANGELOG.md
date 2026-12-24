@@ -20,3 +20,10 @@ change of the minor version (`0.1` → `0.2`) may break, a patch release does no
   bias and stabilization, `YUV_420_888` Frame lending from `AImageReader`, and `CameraView`
   preview in a JNI-created `TextureView` with `cover`/`contain`, rotation, mirroring and
   multi-view handoff.
+- Shared pure-Rust `objc2-*` Apple AVFoundation capture core and macOS backend: built-in and
+  external camera discovery with `NSNotificationCenter` hotplug observation, explicit
+  `NSCameraUsageDescription` (`Undeclared`) and AVFoundation authorization checks,
+  `CameraSession` capture with `CVPixelBuffer` zero-copy `NV12`/`BGRA` Frame lending, runtime
+  controls, lightweight native `Paused` preview freeze, `NSView` + `AVCaptureVideoPreviewLayer`
+  rendering with `cover`/`contain`, mirroring, and multi-view attachment without restarting
+  `AVCaptureSession`, and default macOS `infoPlist` and camera entitlement packaging metadata.

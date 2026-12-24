@@ -32,6 +32,11 @@ impl PreviewViewId {
     pub(crate) const fn as_u64(self) -> u64 {
         self.0
     }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,11 +291,23 @@ fn unavailable_backend() -> Arc<dyn CameraBackend> {
 
 #[cfg(target_os = "android")]
 fn platform_backend() -> Arc<dyn CameraBackend> {
+    if matches!(try_os(), Some(os) if os != Os::Android) {
+        return unavailable_backend();
+    }
     static PLATFORM: OnceLock<Arc<dyn CameraBackend>> = OnceLock::new();
     PLATFORM.get_or_init(crate::android::backend).clone()
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "macos")]
+fn platform_backend() -> Arc<dyn CameraBackend> {
+    if matches!(try_os(), Some(os) if os != Os::MacOs) {
+        return unavailable_backend();
+    }
+    static PLATFORM: OnceLock<Arc<dyn CameraBackend>> = OnceLock::new();
+    PLATFORM.get_or_init(crate::macos::backend).clone()
+}
+
+#[cfg(not(any(target_os = "android", target_os = "macos")))]
 fn platform_backend() -> Arc<dyn CameraBackend> {
     unavailable_backend()
 }

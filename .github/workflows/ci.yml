@@ -122,7 +122,8 @@ jobs:
           targets: aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --target aarch64-apple-darwin --locked -- -D warnings
+      - run: cargo clippy --all-targets --target aarch64-apple-darwin --locked -- -D warnings
+      - run: cargo test --target aarch64-apple-darwin --locked
       - run: cargo clippy --target aarch64-apple-ios --locked -- -D warnings
       - run: cargo clippy --target aarch64-apple-ios-sim --locked -- -D warnings
 

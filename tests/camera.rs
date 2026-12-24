@@ -34,6 +34,7 @@ fn block_on_ready<F: Future>(future: F) -> F::Output {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn available_returns_false_outside_engine() {
     assert!(!block_on_ready(Camera::available()));
@@ -48,10 +49,39 @@ fn available_returns_false_outside_engine() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_backend_reports_undeclared_without_usage_description_and_never_prompts_on_start() {
+    let devices = block_on_ready(Camera::devices());
+    let available = block_on_ready(Camera::available());
+    assert_eq!(available, !devices.is_empty());
+    assert_eq!(
+        block_on_ready(Camera::authorization()),
+        Authorization::Undeclared
+    );
+    assert_eq!(
+        block_on_ready(Camera::request_authorization()),
+        Authorization::Undeclared
+    );
+
+    let subscription = Camera::on_devices_change(|_| {});
+    subscription.unsubscribe();
+
+    let session = nsh_camera_kit::CameraSession::default();
+    let error = block_on_ready(session.start()).unwrap_err();
+    if available {
+        assert_eq!(error.kind(), CameraErrorKind::Undeclared);
+        assert_eq!(error.code(), ERR_PERMISSION_UNDECLARED);
+    } else {
+        assert_eq!(error.kind(), CameraErrorKind::Unavailable);
+        assert_eq!(error.code(), ERR_FEATURE_UNAVAILABLE_ON_PLATFORM);
+    }
+}
+
 #[test]
 fn available_resolves_false_on_unsupported_and_unconfigured_headless_targets() -> Result<(), String>
 {
-    let environments = [
+    let mut environments = vec![
         Environment {
             os: Os::Web,
             ..Environment::default()
@@ -76,10 +106,6 @@ fn available_resolves_false_on_unsupported_and_unconfigured_headless_targets() -
             ..Environment::default()
         },
         Environment {
-            os: Os::MacOs,
-            ..Environment::default()
-        },
-        Environment {
             os: Os::Windows,
             ..Environment::default()
         },
@@ -88,6 +114,12 @@ fn available_resolves_false_on_unsupported_and_unconfigured_headless_targets() -
             ..Environment::default()
         },
     ];
+    if !cfg!(target_os = "macos") {
+        environments.push(Environment {
+            os: Os::MacOs,
+            ..Environment::default()
+        });
+    }
 
     for environment in environments {
         let mut app = Headless::start(EngineConfig {
@@ -99,6 +131,28 @@ fn available_resolves_false_on_unsupported_and_unconfigured_headless_targets() -
     }
 
     Ok(())
+}
+
+#[test]
+fn crate_metadata_declares_macos_camera_usage_description_and_entitlement() {
+    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("Cargo.toml is readable");
+    assert!(
+        manifest.contains("[package.metadata.nsh.macos.infoPlist]"),
+        "Cargo.toml must declare [package.metadata.nsh.macos.infoPlist]"
+    );
+    assert!(
+        manifest.contains("NSCameraUsageDescription = "),
+        "Cargo.toml must declare default macOS NSCameraUsageDescription"
+    );
+    assert!(
+        manifest.contains("[package.metadata.nsh.macos.entitlements]"),
+        "Cargo.toml must declare [package.metadata.nsh.macos.entitlements]"
+    );
+    assert!(
+        manifest.contains("\"com.apple.security.device.camera\" = true"),
+        "Cargo.toml must declare com.apple.security.device.camera = true entitlement"
+    );
 }
 
 #[test]
