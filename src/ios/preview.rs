@@ -9,18 +9,18 @@ use nsh_platform_ios::{ComponentContext, Components, NativeComponent};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_av_foundation::{
-    AVCaptureDevice, AVCaptureVideoPreviewLayer, AVLayerVideoGravityResizeAspect,
-    AVLayerVideoGravityResizeAspectFill,
-};
+use objc2_av_foundation::{AVCaptureDevice, AVCaptureVideoPreviewLayer};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect};
 use objc2_foundation::{NSObject, NSObjectProtocol};
-use objc2_quartz_core::{CALayer, CATransaction, CATransform3D, CATransform3DIdentity};
+use objc2_quartz_core::CALayer;
 use objc2_ui_kit::{UIEvent, UIResponder, UIView};
 
 use super::orientation;
 use crate::apple::mapping::{IosInterfaceOrientation, ios_video_rotation_angle};
-use crate::apple::preview_registry::{self, PreviewBinding, SendDevice, SendSession};
+use crate::apple::preview_registry::{
+    self, PreviewBinding, SendDevice, SendSession, apply_preview_connection_mirror_and_pause,
+    apply_preview_layer_fit, sync_preview_layer_bounds, without_animation,
+};
 use crate::backend::{BackendSubscription, PreviewViewId};
 use crate::geometry::CameraViewFit;
 use crate::view::CAMERA_VIEW_NATIVE_COMPONENT;
@@ -65,20 +65,14 @@ define_class!(
         fn layout_subviews(&self) {
             // SAFETY: `self` is a valid `UIView` subclass instance on the main thread.
             let (): () = unsafe { msg_send![super(self), layoutSubviews] };
-            self.sync_layer_geometry();
-            let mtm = MainThreadMarker::from(self);
-            let current = orientation::refresh_from_window(mtm, self.window().as_deref());
-            self.sync_connection_state(current);
+            self.refresh_layout_and_orientation();
         }
 
         #[unsafe(method(didMoveToWindow))]
         fn did_move_to_window(&self) {
             // SAFETY: `self` is a valid `UIView` subclass instance on the main thread.
             let (): () = unsafe { msg_send![super(self), didMoveToWindow] };
-            self.sync_layer_geometry();
-            let mtm = MainThreadMarker::from(self);
-            let current = orientation::refresh_from_window(mtm, self.window().as_deref());
-            self.sync_connection_state(current);
+            self.refresh_layout_and_orientation();
         }
 
         #[unsafe(method_id(hitTest:withEvent:))]
@@ -111,38 +105,20 @@ impl IosCameraView {
         view
     }
 
+    fn refresh_layout_and_orientation(&self) {
+        self.sync_layer_geometry();
+        let mtm = MainThreadMarker::from(self);
+        let current = orientation::refresh_from_window(mtm, self.window().as_deref());
+        self.sync_connection_state(current);
+    }
+
     fn sync_layer_geometry(&self) {
-        let bounds = self.bounds();
-        let layer_bounds = CGRect::new(CGPoint::ZERO, bounds.size);
-        let center = CGPoint::new(
-            bounds.origin.x + bounds.size.width * 0.5,
-            bounds.origin.y + bounds.size.height * 0.5,
-        );
-        without_animation(|| {
-            let layer = &self.ivars().preview_layer;
-            layer.setBounds(layer_bounds);
-            layer.setPosition(center);
-        });
+        sync_preview_layer_bounds(&self.ivars().preview_layer, self.bounds());
     }
 
     fn apply_fit(&self, fit: CameraViewFit) {
         self.ivars().fit.set(fit);
-        let gravity = match fit {
-            CameraViewFit::Contain => {
-                // SAFETY: `AVLayerVideoGravityResizeAspect` is a static framework constant.
-                unsafe { AVLayerVideoGravityResizeAspect }
-            }
-            CameraViewFit::Cover => {
-                // SAFETY: `AVLayerVideoGravityResizeAspectFill` is a static framework constant.
-                unsafe { AVLayerVideoGravityResizeAspectFill }
-            }
-        };
-        if let Some(gravity) = gravity {
-            without_animation(|| {
-                // SAFETY: `gravity` is a valid `AVLayerVideoGravity` constant and `preview_layer` is live.
-                unsafe { self.ivars().preview_layer.setVideoGravity(gravity) };
-            });
-        }
+        apply_preview_layer_fit(&self.ivars().preview_layer, fit);
     }
 
     fn apply_mirrored(&self, mirrored: bool) {
@@ -215,35 +191,17 @@ impl IosCameraView {
         // SAFETY: `layer` is a live `AVCaptureVideoPreviewLayer` owned by `self`.
         let connection = unsafe { layer.connection() };
         without_animation(|| {
-            if let Some(connection) = connection {
-                if let Some(angle) = preview_angle {
-                    apply_connection_rotation(&connection, interface_orientation, angle);
-                }
-                // SAFETY: `connection` is a live retained `AVCaptureConnection`.
-                let supports_mirror = unsafe { connection.isVideoMirroringSupported() };
-                if supports_mirror {
-                    // SAFETY: `connection` is live and `isVideoMirroringSupported()` returned true above.
-                    unsafe {
-                        connection.setAutomaticallyAdjustsVideoMirroring(false);
-                        connection.setVideoMirrored(mirrored);
-                    }
-                    // SAFETY: `CATransform3DIdentity` is a static immutable QuartzCore constant.
-                    layer.setTransform(unsafe { CATransform3DIdentity });
-                } else {
-                    let transform = if mirrored {
-                        CATransform3D::new_scale(-1.0, 1.0, 1.0)
-                    } else {
-                        // SAFETY: `CATransform3DIdentity` is a static immutable QuartzCore constant.
-                        unsafe { CATransform3DIdentity }
-                    };
-                    layer.setTransform(transform);
-                }
-                // SAFETY: `connection` is a live retained `AVCaptureConnection`.
-                unsafe { connection.setEnabled(!paused) };
-            } else {
-                // SAFETY: `CATransform3DIdentity` is a static immutable QuartzCore constant.
-                layer.setTransform(unsafe { CATransform3DIdentity });
+            if let Some(connection) = connection.as_deref()
+                && let Some(angle) = preview_angle
+            {
+                apply_connection_rotation(connection, interface_orientation, angle);
             }
+            apply_preview_connection_mirror_and_pause(
+                layer,
+                connection.as_deref(),
+                mirrored,
+                paused,
+            );
         });
         if let (Some(entry), Some(angle)) = (binding, preview_angle) {
             (entry.on_preview_angle)(angle);
@@ -309,13 +267,6 @@ fn coordinator_preview_angle(coordinator: &AnyObject) -> Option<f64> {
     let angle: CGFloat =
         unsafe { msg_send![coordinator, videoRotationAngleForHorizonLevelPreview] };
     angle.is_finite().then_some(angle)
-}
-
-fn without_animation(update: impl FnOnce()) {
-    CATransaction::begin();
-    CATransaction::setDisableActions(true);
-    update();
-    CATransaction::commit();
 }
 
 struct IosCameraViewComponent {

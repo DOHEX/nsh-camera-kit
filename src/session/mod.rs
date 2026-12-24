@@ -148,6 +148,7 @@ struct SessionData {
     lease: Option<DeviceLease>,
     device_subscription: Option<BackendSubscription>,
     interruption: Option<ActiveInterruption>,
+    pending_startup_interruption: Option<InterruptionReason>,
     lifecycle_watcher: Option<(EngineId, Arc<StopFlag>)>,
     next_observer_id: u64,
     observers: Vec<(u64, SessionObserver)>,
@@ -175,6 +176,7 @@ impl SessionData {
             lease: None,
             device_subscription: None,
             interruption: None,
+            pending_startup_interruption: None,
             lifecycle_watcher: None,
             next_observer_id: 1,
             observers: Vec::new(),
@@ -252,6 +254,7 @@ impl SessionData {
         self.preview_rotation = Rotation::Upright;
         self.watched_device_id = None;
         self.interruption = None;
+        self.pending_startup_interruption = None;
         let controls_reset =
             self.update_controls(|controls| *controls = CameraControlsEvent::default());
         let released = ReleasedHardware {
@@ -1891,7 +1894,14 @@ impl CameraSession {
             );
         }
 
-        let (transition, controls_event, preview, installed_capture, observers) = {
+        let (
+            transition,
+            startup_interruption,
+            controls_event,
+            preview,
+            installed_capture,
+            observers,
+        ) = {
             let mut data = self.inner.lock_data();
             if data.generation != my_gen || data.state == CameraSessionState::Closed {
                 drop(data);
@@ -1899,16 +1909,26 @@ impl CameraSession {
                 return Err(superseded_error());
             }
             let previous = data.state;
-            data.state = target_state;
+            let startup_interruption = data.pending_startup_interruption.take();
+            let final_state = if startup_interruption.is_some() {
+                CameraSessionState::Interrupted
+            } else {
+                target_state
+            };
+            data.state = final_state;
             let controls_event = data.update_controls(|controls| *controls = applied_controls);
             data.active = Some(resolved);
             data.preview_rotation = capture.preview_rotation();
             let installed = capture.clone();
             data.set_capture(capture, capture_token);
-            data.interruption = None;
+            data.interruption = startup_interruption.map(|_| ActiveInterruption {
+                resume_state: target_state,
+                from_background: false,
+            });
             let preview = data.take_preview_notification();
             (
-                CameraStateEvent::new(previous, target_state),
+                (previous != final_state).then(|| CameraStateEvent::new(previous, final_state)),
+                startup_interruption,
                 controls_event,
                 preview,
                 installed,
@@ -1918,11 +1938,19 @@ impl CameraSession {
 
         installed_capture.on_previews_changed();
         emit_preview(preview);
-        emit_to(&observers, CameraSessionEvent::State(transition));
+        if let Some(transition) = transition {
+            emit_to(&observers, CameraSessionEvent::State(transition));
+        }
         if let Some(reason) = ended_interruption {
             emit_to(
                 &observers,
                 CameraSessionEvent::Interrupted(CameraInterruptedEvent::new(false, reason)),
+            );
+        }
+        if let Some(reason) = startup_interruption {
+            emit_to(
+                &observers,
+                CameraSessionEvent::Interrupted(CameraInterruptedEvent::new(true, reason)),
             );
         }
         emit_controls_if_some(&observers, controls_event);
@@ -2011,6 +2039,12 @@ impl CameraSession {
         stabilization: StabilizationMode,
     ) -> Result<OpenedCapture, CameraError> {
         let capture_token = NEXT_CAPTURE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut data = self.inner.lock_data();
+            if data.generation == my_gen {
+                data.pending_startup_interruption = None;
+            }
+        }
         let observer = self.make_backend_event_observer(BackendEventSource {
             generation: my_gen,
             capture_token,
@@ -2140,7 +2174,7 @@ impl CameraSession {
             .open_capture_for_generation(&backend, my_gen, &resolved, target_state, requested_stab)
             .await?;
 
-        let (controls_event, preview, installed_capture, observers) = {
+        let (controls_event, interruption_event, preview, installed_capture, observers) = {
             let mut data = self.inner.lock_data();
             if data.generation != my_gen || data.state == CameraSessionState::Closed {
                 drop(data);
@@ -2153,9 +2187,28 @@ impl CameraSession {
             data.preview_rotation = capture.preview_rotation();
             let installed = capture.clone();
             data.set_capture(capture, capture_token);
+            let interruption_event = data.pending_startup_interruption.take().and_then(|reason| {
+                if !matches!(
+                    data.state,
+                    CameraSessionState::Running | CameraSessionState::Paused
+                ) {
+                    return None;
+                }
+                let previous = data.state;
+                data.state = CameraSessionState::Interrupted;
+                data.interruption = Some(ActiveInterruption {
+                    resume_state: previous,
+                    from_background: false,
+                });
+                Some((
+                    CameraStateEvent::new(previous, CameraSessionState::Interrupted),
+                    reason,
+                ))
+            });
             let preview = data.take_preview_notification();
             (
                 controls_event,
+                interruption_event,
                 preview,
                 installed,
                 data.snapshot_observers(),
@@ -2165,6 +2218,13 @@ impl CameraSession {
         installed_capture.on_previews_changed();
         emit_preview(preview);
         emit_controls_if_some(&observers, controls_event);
+        if let Some((transition, reason)) = interruption_event {
+            emit_to(&observers, CameraSessionEvent::State(transition));
+            emit_to(
+                &observers,
+                CameraSessionEvent::Interrupted(CameraInterruptedEvent::new(true, reason)),
+            );
+        }
 
         Ok(())
     }
@@ -2386,12 +2446,17 @@ fn handle_backend_event(
         BackendSessionEvent::Interrupted { reason } => {
             let (previous, observers) = {
                 let mut data = inner.lock_data();
-                if !source.is_current(&data)
-                    || !matches!(
-                        data.state,
-                        CameraSessionState::Running | CameraSessionState::Paused
-                    )
-                {
+                if !source.is_current(&data) || data.state == CameraSessionState::Closed {
+                    return;
+                }
+                if data.capture.is_none() {
+                    data.pending_startup_interruption = Some(reason);
+                    return;
+                }
+                if !matches!(
+                    data.state,
+                    CameraSessionState::Running | CameraSessionState::Paused
+                ) {
                     return;
                 }
                 let previous = data.state;
@@ -2426,7 +2491,14 @@ fn handle_backend_event(
 
             let outcome = {
                 let mut data = inner.lock_data();
-                if !source.is_current(&data) || data.state != CameraSessionState::Interrupted {
+                if !source.is_current(&data) {
+                    return;
+                }
+                if data.capture.is_none() {
+                    data.pending_startup_interruption = None;
+                    return;
+                }
+                if data.state != CameraSessionState::Interrupted {
                     return;
                 }
                 let Some(active) = data.interruption else {
@@ -2528,5 +2600,335 @@ fn handle_backend_event(
                 CameraSessionEvent::Error(CameraErrorEvent::from_error(&error)),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::{Future, ready};
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+    use crate::backend::{
+        BackendFuture, BackendId, BackendSessionEvent, BackendSubscription, CameraBackend,
+        CaptureHandle, CaptureStartRequest, DevicesObserver, FrameSink, SessionEventObserver,
+        install_global_backend, lock_global_backend_for_test,
+    };
+    use crate::types::{CameraDevice, CameraFacing, CameraFormat, Lens};
+
+    fn block_on_ready<F: Future>(future: F) -> F::Output {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut pinned = Box::pin(future);
+        match Pin::as_mut(&mut pinned).poll(&mut cx) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("expected test future to complete synchronously"),
+        }
+    }
+
+    struct BackendGuard(Option<Arc<dyn CameraBackend>>);
+
+    impl Drop for BackendGuard {
+        fn drop(&mut self) {
+            install_global_backend(self.0.take());
+        }
+    }
+
+    enum StartupInterruptionHook {
+        DuringStart(InterruptionReason),
+        EndedDuringStart(InterruptionReason),
+        DuringZoom(InterruptionReason),
+    }
+
+    struct StubCapture {
+        observer: SessionEventObserver,
+        interrupt_on_zoom: Option<InterruptionReason>,
+    }
+
+    impl CaptureHandle for StubCapture {
+        fn set_paused(&self, _paused: bool) -> BackendFuture<Result<(), CameraError>> {
+            Box::pin(ready(Ok(())))
+        }
+
+        fn reconfigure(
+            &self,
+            _format: CameraFormat,
+            _fps: f64,
+            stabilization: StabilizationMode,
+        ) -> BackendFuture<Result<StabilizationMode, CameraError>> {
+            Box::pin(ready(Ok(stabilization)))
+        }
+
+        fn effective_stabilization(&self) -> StabilizationMode {
+            StabilizationMode::Off
+        }
+
+        fn preview_rotation(&self) -> Rotation {
+            Rotation::Upright
+        }
+
+        fn on_previews_changed(&self) {}
+
+        fn set_zoom(&self, zoom: f64) -> BackendFuture<Result<f64, CameraError>> {
+            if let Some(reason) = self.interrupt_on_zoom {
+                (self.observer)(BackendSessionEvent::Interrupted { reason });
+            }
+            Box::pin(ready(Ok(zoom)))
+        }
+
+        fn set_torch(&self, _mode: TorchMode) -> BackendFuture<Result<(), CameraError>> {
+            Box::pin(ready(Ok(())))
+        }
+
+        fn set_torch_level(&self, level: f64) -> BackendFuture<Result<f64, CameraError>> {
+            Box::pin(ready(Ok(level)))
+        }
+
+        fn set_focus_mode(&self, _mode: FocusMode) -> BackendFuture<Result<(), CameraError>> {
+            Box::pin(ready(Ok(())))
+        }
+
+        fn set_exposure_mode(&self, _mode: ExposureMode) -> BackendFuture<Result<(), CameraError>> {
+            Box::pin(ready(Ok(())))
+        }
+
+        fn focus_at(&self, _point: NormalizedPoint) -> BackendFuture<Result<(), CameraError>> {
+            Box::pin(ready(Ok(())))
+        }
+
+        fn expose_at(&self, _point: NormalizedPoint) -> BackendFuture<Result<(), CameraError>> {
+            Box::pin(ready(Ok(())))
+        }
+
+        fn set_exposure_bias(&self, ev: f64) -> BackendFuture<Result<f64, CameraError>> {
+            Box::pin(ready(Ok(ev)))
+        }
+
+        fn stop(&self) -> BackendFuture<Result<(), CameraError>> {
+            Box::pin(ready(Ok(())))
+        }
+
+        fn stop_sync(&self) {}
+    }
+
+    struct StubBackend {
+        device: CameraDevice,
+        hook: Mutex<Option<StartupInterruptionHook>>,
+        last_observer: Mutex<Option<SessionEventObserver>>,
+    }
+
+    impl StubBackend {
+        fn new(hook: StartupInterruptionHook) -> Self {
+            let device = CameraDevice::new(
+                "ios-rear",
+                "Back Triple Camera",
+                CameraFacing::Back,
+                Lens::MultiCam,
+            )
+            .with_default(true)
+            .with_zoom_range(0.5, 10.0)
+            .with_formats(vec![CameraFormat::new(1920, 1080, 15.0, 60.0)]);
+            Self {
+                device,
+                hook: Mutex::new(Some(hook)),
+                last_observer: Mutex::new(None),
+            }
+        }
+
+        fn emit(&self, event: BackendSessionEvent) {
+            let observer = self.last_observer.lock().unwrap().clone().unwrap();
+            observer(event);
+        }
+    }
+
+    impl CameraBackend for StubBackend {
+        fn backend_id(&self) -> BackendId {
+            BackendId::new(999)
+        }
+
+        fn available(&self) -> BackendFuture<bool> {
+            Box::pin(ready(true))
+        }
+
+        fn devices(&self) -> BackendFuture<Vec<CameraDevice>> {
+            Box::pin(ready(vec![self.device.clone()]))
+        }
+
+        fn subscribe_devices(&self, _observer: DevicesObserver) -> BackendSubscription {
+            BackendSubscription::inert()
+        }
+
+        fn authorization(&self) -> BackendFuture<Authorization> {
+            Box::pin(ready(Authorization::Granted))
+        }
+
+        fn request_authorization(&self) -> BackendFuture<Authorization> {
+            Box::pin(ready(Authorization::Granted))
+        }
+
+        fn start_capture(
+            &self,
+            _request: CaptureStartRequest,
+            observer: SessionEventObserver,
+            _frames: FrameSink,
+        ) -> BackendFuture<Result<Arc<dyn CaptureHandle>, CameraError>> {
+            *self.last_observer.lock().unwrap() = Some(observer.clone());
+            let mut interrupt_on_zoom = None;
+            if let Some(hook) = self.hook.lock().unwrap().take() {
+                match hook {
+                    StartupInterruptionHook::DuringStart(reason) => {
+                        observer(BackendSessionEvent::Interrupted { reason });
+                    }
+                    StartupInterruptionHook::EndedDuringStart(reason) => {
+                        observer(BackendSessionEvent::Interrupted { reason });
+                        observer(BackendSessionEvent::InterruptionEnded { reason });
+                    }
+                    StartupInterruptionHook::DuringZoom(reason) => {
+                        interrupt_on_zoom = Some(reason);
+                    }
+                }
+            }
+            let handle: Arc<dyn CaptureHandle> = Arc::new(StubCapture {
+                observer,
+                interrupt_on_zoom,
+            });
+            Box::pin(ready(Ok(handle)))
+        }
+    }
+
+    #[test]
+    fn startup_interruption_transitions_in_order_and_recovers() {
+        let _serial = lock_global_backend_for_test();
+
+        let backend = Arc::new(StubBackend::new(StartupInterruptionHook::DuringStart(
+            InterruptionReason::System,
+        )));
+        let _guard = BackendGuard(install_global_backend(Some(backend.clone())));
+
+        let session =
+            CameraSession::new(CameraSessionConfig::new().with_pause_in_background(false));
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = events.clone();
+        let _sub = session.on_event(move |event| {
+            let label = match event {
+                CameraSessionEvent::State(state) => {
+                    format!("state:{:?}->{:?}", state.previous, state.state)
+                }
+                CameraSessionEvent::Interrupted(ev) => {
+                    format!("interrupted:{}:{:?}", ev.interrupted, ev.reason)
+                }
+                CameraSessionEvent::Controls(_) => "controls".to_owned(),
+                CameraSessionEvent::Error(_) => "error".to_owned(),
+            };
+            recorded.lock().unwrap().push(label);
+        });
+
+        block_on_ready(session.start()).expect("interrupted startup succeeds");
+        assert_eq!(session.state(), CameraSessionState::Interrupted);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "state:Idle->Starting",
+                "state:Starting->Interrupted",
+                "interrupted:true:System",
+            ]
+        );
+
+        backend.emit(BackendSessionEvent::InterruptionEnded {
+            reason: InterruptionReason::System,
+        });
+        assert_eq!(session.state(), CameraSessionState::Running);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "state:Idle->Starting",
+                "state:Starting->Interrupted",
+                "interrupted:true:System",
+                "state:Interrupted->Running",
+                "interrupted:false:System",
+            ]
+        );
+
+        block_on_ready(session.close());
+    }
+
+    #[test]
+    fn startup_interruption_during_control_application_and_cancelled_interruption_behave_cleanly() {
+        let _serial = lock_global_backend_for_test();
+
+        let backend = Arc::new(StubBackend::new(StartupInterruptionHook::DuringZoom(
+            InterruptionReason::InUseByAnotherClient,
+        )));
+        let _guard = BackendGuard(install_global_backend(Some(backend.clone())));
+
+        let session =
+            CameraSession::new(CameraSessionConfig::new().with_pause_in_background(false));
+        let _ = block_on_ready(session.set_zoom(2.0));
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = events.clone();
+        let _sub = session.on_event(move |event| match event {
+            CameraSessionEvent::State(state) => {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(format!("state:{:?}->{:?}", state.previous, state.state));
+            }
+            CameraSessionEvent::Interrupted(ev) => {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(format!("interrupted:{}:{:?}", ev.interrupted, ev.reason));
+            }
+            _ => {}
+        });
+
+        block_on_ready(session.start()).expect("startup with interruption during zoom succeeds");
+        assert_eq!(session.state(), CameraSessionState::Interrupted);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "state:Idle->Starting",
+                "state:Starting->Interrupted",
+                "interrupted:true:InUseByAnotherClient",
+            ]
+        );
+        backend.emit(BackendSessionEvent::InterruptionEnded {
+            reason: InterruptionReason::InUseByAnotherClient,
+        });
+        assert_eq!(session.state(), CameraSessionState::Running);
+        block_on_ready(session.close());
+
+        let cancelled_backend = Arc::new(StubBackend::new(
+            StartupInterruptionHook::EndedDuringStart(InterruptionReason::System),
+        ));
+        install_global_backend(Some(cancelled_backend));
+        let session2 =
+            CameraSession::new(CameraSessionConfig::new().with_pause_in_background(false));
+        let events2 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded2 = events2.clone();
+        let _sub2 = session2.on_event(move |event| match event {
+            CameraSessionEvent::State(state) => {
+                recorded2
+                    .lock()
+                    .unwrap()
+                    .push(format!("state:{:?}->{:?}", state.previous, state.state));
+            }
+            CameraSessionEvent::Interrupted(ev) => {
+                recorded2
+                    .lock()
+                    .unwrap()
+                    .push(format!("interrupted:{}:{:?}", ev.interrupted, ev.reason));
+            }
+            _ => {}
+        });
+        block_on_ready(session2.start()).expect("startup with ended interruption succeeds");
+        assert_eq!(session2.state(), CameraSessionState::Running);
+        assert_eq!(
+            *events2.lock().unwrap(),
+            vec!["state:Idle->Starting", "state:Starting->Running"]
+        );
+        block_on_ready(session2.close());
     }
 }

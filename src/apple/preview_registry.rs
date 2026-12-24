@@ -4,9 +4,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use objc2::rc::Retained;
 #[cfg(target_os = "ios")]
 use objc2_av_foundation::AVCaptureDevice;
-use objc2_av_foundation::AVCaptureSession;
+use objc2_av_foundation::{
+    AVCaptureConnection, AVCaptureSession, AVCaptureVideoPreviewLayer,
+    AVLayerVideoGravityResizeAspect, AVLayerVideoGravityResizeAspectFill,
+};
+use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_quartz_core::{CATransaction, CATransform3D, CATransform3DIdentity};
 
 use crate::backend::PreviewViewId;
+use crate::geometry::CameraViewFit;
 #[cfg(target_os = "ios")]
 use crate::types::CameraFacing;
 
@@ -177,5 +183,77 @@ pub(crate) fn sync_capture_views(
     });
     for notifier in notifications {
         notifier();
+    }
+}
+
+pub(crate) fn without_animation(update: impl FnOnce()) {
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    update();
+    CATransaction::commit();
+}
+
+pub(crate) fn sync_preview_layer_bounds(layer: &AVCaptureVideoPreviewLayer, bounds: CGRect) {
+    let layer_bounds = CGRect::new(CGPoint::ZERO, bounds.size);
+    let center = CGPoint::new(
+        bounds.origin.x + bounds.size.width * 0.5,
+        bounds.origin.y + bounds.size.height * 0.5,
+    );
+    without_animation(|| {
+        layer.setBounds(layer_bounds);
+        layer.setPosition(center);
+    });
+}
+
+pub(crate) fn apply_preview_layer_fit(layer: &AVCaptureVideoPreviewLayer, fit: CameraViewFit) {
+    let gravity = match fit {
+        CameraViewFit::Contain => {
+            // SAFETY: `AVLayerVideoGravityResizeAspect` is a static framework constant.
+            unsafe { AVLayerVideoGravityResizeAspect }
+        }
+        CameraViewFit::Cover => {
+            // SAFETY: `AVLayerVideoGravityResizeAspectFill` is a static framework constant.
+            unsafe { AVLayerVideoGravityResizeAspectFill }
+        }
+    };
+    if let Some(gravity) = gravity {
+        without_animation(|| {
+            // SAFETY: `gravity` is a valid `AVLayerVideoGravity` constant and `layer` is live.
+            unsafe { layer.setVideoGravity(gravity) };
+        });
+    }
+}
+
+pub(crate) fn apply_preview_connection_mirror_and_pause(
+    layer: &AVCaptureVideoPreviewLayer,
+    connection: Option<&AVCaptureConnection>,
+    mirrored: bool,
+    paused: bool,
+) {
+    if let Some(connection) = connection {
+        // SAFETY: `connection` is a live `AVCaptureConnection`.
+        let supports_mirror = unsafe { connection.isVideoMirroringSupported() };
+        if supports_mirror {
+            // SAFETY: `connection` is live and `isVideoMirroringSupported()` returned true above.
+            unsafe {
+                connection.setAutomaticallyAdjustsVideoMirroring(false);
+                connection.setVideoMirrored(mirrored);
+            }
+            // SAFETY: `CATransform3DIdentity` is a static immutable QuartzCore constant.
+            layer.setTransform(unsafe { CATransform3DIdentity });
+        } else {
+            let transform = if mirrored {
+                CATransform3D::new_scale(-1.0, 1.0, 1.0)
+            } else {
+                // SAFETY: `CATransform3DIdentity` is a static immutable QuartzCore constant.
+                unsafe { CATransform3DIdentity }
+            };
+            layer.setTransform(transform);
+        }
+        // SAFETY: `connection` is a live `AVCaptureConnection`.
+        unsafe { connection.setEnabled(!paused) };
+    } else {
+        // SAFETY: `CATransform3DIdentity` is a static immutable QuartzCore constant.
+        layer.setTransform(unsafe { CATransform3DIdentity });
     }
 }

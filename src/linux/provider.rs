@@ -760,6 +760,7 @@ mod tests {
 
     #[test]
     fn linux_backend_maps_ebusy_and_eacces_and_hotplug_unplug_through_session() {
+        let _serial = crate::backend::lock_global_backend_for_test();
         let provider = StubProvider::new(Vec::new());
         let backend = LinuxBackend::with_provider(BackendId::new(102), provider.clone());
         let previous = crate::backend::install_global_backend(Some(backend));

@@ -200,19 +200,6 @@ pub(crate) fn frame_rotation_for_preview_angle(
     rotation_from_clockwise_degrees(preview_angle - output_rotation)
 }
 
-#[cfg(test)]
-pub(crate) const fn ios_frame_rotation(
-    orientation: IosInterfaceOrientation,
-    facing: CameraFacing,
-) -> Rotation {
-    match ios_video_rotation_angle(orientation, facing) {
-        90 => Rotation::Clockwise90,
-        180 => Rotation::Clockwise180,
-        270 => Rotation::Clockwise270,
-        _ => Rotation::Upright,
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RawAuthorizationStatus {
     NotDetermined,
@@ -391,7 +378,6 @@ fn ios_preferred_rear(
     let preferred_kinds = [
         AppleDeviceKind::BuiltInTriple,
         AppleDeviceKind::BuiltInDualWide,
-        AppleDeviceKind::BuiltInDual,
         AppleDeviceKind::BuiltInWideAngle,
     ];
     for kind in preferred_kinds {
@@ -1209,6 +1195,32 @@ mod tests {
         assert_eq!(dual_default.device.id, "rear-dual-wide");
         assert_eq!(dual_default.device.lens, Lens::MultiCam);
 
+        let dual_tele_devices = build_devices(&[
+            (
+                "rear-wide",
+                AppleDeviceKind::BuiltInWideAngle,
+                ApplePosition::Back,
+            ),
+            (
+                "rear-dual",
+                AppleDeviceKind::BuiltInDual,
+                ApplePosition::Back,
+            ),
+        ]);
+        let dual_tele_default =
+            select_camera_format(&dual_tele_devices, &CameraSessionConfig::new())
+                .expect("wide fallback resolves over wide+tele dual");
+        assert_eq!(dual_tele_default.device.id, "rear-wide");
+        assert_eq!(dual_tele_default.device.lens, Lens::Wide);
+        let explicit_dual_tele = select_camera_format(
+            &dual_tele_devices,
+            &CameraSessionConfig::new()
+                .with_facing(CameraFacing::Back)
+                .with_lens(Lens::MultiCam),
+        )
+        .expect("explicit dual multi-cam remains selectable");
+        assert_eq!(explicit_dual_tele.device.id, "rear-dual");
+
         let wide_only_devices = build_devices(&[
             (
                 "rear-wide",
@@ -1387,7 +1399,10 @@ mod tests {
                 expected_angle
             );
             assert_eq!(
-                ios_frame_rotation(orientation, CameraFacing::Back),
+                frame_rotation_for_preview_angle(
+                    f64::from(ios_video_rotation_angle(orientation, CameraFacing::Back)),
+                    0.0,
+                ),
                 expected_rotation
             );
         }
@@ -1412,7 +1427,10 @@ mod tests {
                 expected_angle
             );
             assert_eq!(
-                ios_frame_rotation(orientation, CameraFacing::Front),
+                frame_rotation_for_preview_angle(
+                    f64::from(ios_video_rotation_angle(orientation, CameraFacing::Front)),
+                    0.0,
+                ),
                 expected_rotation
             );
         }
@@ -1425,7 +1443,13 @@ mod tests {
                 IosInterfaceOrientation::LandscapeLeft,
             ] {
                 assert_eq!(ios_video_rotation_angle(orientation, facing), 0);
-                assert_eq!(ios_frame_rotation(orientation, facing), Rotation::Upright);
+                assert_eq!(
+                    frame_rotation_for_preview_angle(
+                        f64::from(ios_video_rotation_angle(orientation, facing)),
+                        0.0,
+                    ),
+                    Rotation::Upright
+                );
             }
         }
 
@@ -1572,7 +1596,10 @@ mod tests {
         ];
 
         for (facing, mirror, orientation, (view_w, view_h), (expected_x, expected_y)) in cases {
-            let rotation = ios_frame_rotation(orientation, facing);
+            let rotation = frame_rotation_for_preview_angle(
+                f64::from(ios_video_rotation_angle(orientation, facing)),
+                0.0,
+            );
             let mirrored = mirror.resolve(Some(facing));
             let geo = ViewfinderGeometry::new(
                 view_w,
@@ -1635,7 +1662,10 @@ mod tests {
             use crate::types::NormalizedPoint;
 
             let frame_width = frame_height + extra_width;
-            let rotation = ios_frame_rotation(orientation, facing);
+            let rotation = frame_rotation_for_preview_angle(
+                f64::from(ios_video_rotation_angle(orientation, facing)),
+                0.0,
+            );
             let mirrored = mirror.resolve(Some(facing));
             if mirror == CameraViewMirror::Auto {
                 proptest::prop_assert_eq!(mirrored, facing == CameraFacing::Front);

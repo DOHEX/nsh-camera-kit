@@ -1,6 +1,8 @@
 use std::ffi::c_float;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
+#[cfg(target_os = "ios")]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -88,7 +90,6 @@ struct CaptureState {
     stopped: bool,
     effective_stabilization: StabilizationMode,
     last_interruption_reason: InterruptionReason,
-    pending_interruption: Option<InterruptionReason>,
 }
 
 impl CaptureState {
@@ -117,7 +118,7 @@ struct CaptureShared {
     paused: Arc<AtomicBool>,
     rotation: Arc<AtomicU8>,
     #[cfg(target_os = "ios")]
-    output_rotation_bits: AtomicU64,
+    output_rotation_degrees: OnceLock<f64>,
     applied_preference: Arc<AtomicU8>,
     configured_fourcc: Arc<AtomicU32>,
     state: Mutex<CaptureState>,
@@ -148,7 +149,7 @@ impl AppleCapture {
             paused: Arc::new(AtomicBool::new(false)),
             rotation: Arc::new(AtomicU8::new(rotation_to_u8(Rotation::Upright))),
             #[cfg(target_os = "ios")]
-            output_rotation_bits: AtomicU64::new(0.0_f64.to_bits()),
+            output_rotation_degrees: OnceLock::new(),
             applied_preference: Arc::new(AtomicU8::new(initial_preference)),
             configured_fourcc: Arc::new(AtomicU32::new(0)),
             state: Mutex::new(CaptureState {
@@ -156,7 +157,6 @@ impl AppleCapture {
                 stopped: false,
                 effective_stabilization: StabilizationMode::Off,
                 last_interruption_reason: InterruptionReason::Unknown,
-                pending_interruption: None,
             }),
         });
         let opening = shared.clone();
@@ -179,7 +179,7 @@ impl CaptureShared {
 
     #[cfg(target_os = "ios")]
     fn update_preview_angle(&self, preview_angle_degrees: f64) {
-        let output_rotation = f64::from_bits(self.output_rotation_bits.load(Ordering::Acquire));
+        let output_rotation = self.output_rotation_degrees.get().copied().unwrap_or(0.0);
         let next = frame_rotation_for_preview_angle(preview_angle_degrees, output_rotation);
         let encoded = rotation_to_u8(next);
         if self.rotation.swap(encoded, Ordering::AcqRel) != encoded {
@@ -271,8 +271,7 @@ impl CaptureShared {
             #[cfg(target_os = "ios")]
             {
                 let output_rotation = configure_video_data_connection(&output);
-                self.output_rotation_bits
-                    .store(output_rotation.to_bits(), Ordering::Release);
+                let _ = self.output_rotation_degrees.set(output_rotation);
             }
 
             apply_device_format_and_fps(&device, request.format, request.fps)?;
@@ -294,8 +293,7 @@ impl CaptureShared {
         #[cfg(target_os = "ios")]
         let facing = device_facing(policy, &device);
         #[cfg(target_os = "ios")]
-        let output_rotation_degrees =
-            f64::from_bits(self.output_rotation_bits.load(Ordering::Acquire));
+        let output_rotation_degrees = self.output_rotation_degrees.get().copied().unwrap_or(0.0);
         #[cfg(target_os = "ios")]
         {
             let initial_interface = crate::ios::orientation::current();
@@ -324,7 +322,13 @@ impl CaptureShared {
         // SAFETY: `session` is fully configured and started off the main thread.
         unsafe { session.startRunning() };
         // SAFETY: `session` is a live retained `AVCaptureSession`.
-        if !unsafe { session.isRunning() } {
+        let running = unsafe { session.isRunning() };
+        #[cfg(target_os = "ios")]
+        // SAFETY: `session` is a live retained `AVCaptureSession`.
+        let interrupted = unsafe { session.isInterrupted() };
+        #[cfg(not(target_os = "ios"))]
+        let interrupted = false;
+        if !running && !interrupted {
             abort_startup(&session, &output, &delegate, &observers);
             return Err(CameraError::new(
                 CameraErrorKind::Io,
@@ -335,7 +339,7 @@ impl CaptureShared {
         let send_session = SendSession::new(session.clone());
         #[cfg(target_os = "ios")]
         let preview_device = SendDevice::new(device.clone());
-        {
+        let initial_interruption = {
             let mut state = self.lock();
             if state.stopped {
                 drop(state);
@@ -359,6 +363,10 @@ impl CaptureShared {
                 #[cfg(target_os = "ios")]
                 _orientation_subscription: orientation_subscription,
             });
+            interrupted.then_some(state.last_interruption_reason)
+        };
+        if let Some(reason) = initial_interruption {
+            (self.observer)(BackendSessionEvent::Interrupted { reason });
         }
         self.sync_previews_with(
             Some(send_session),
@@ -397,17 +405,12 @@ impl CaptureShared {
                 // SAFETY: `notification` is a valid non-null `NSNotification` delivered by `NSNotificationCenter`.
                 let notification = unsafe { notification.as_ref() };
                 let reason = extract_interruption_reason(notification);
-                let active = {
+                let stopped = {
                     let mut state = capture.lock();
                     state.last_interruption_reason = reason;
-                    if state.hardware.is_some() {
-                        true
-                    } else {
-                        state.pending_interruption = Some(reason);
-                        false
-                    }
+                    state.stopped
                 };
-                if active {
+                if !stopped {
                     (capture.observer)(BackendSessionEvent::Interrupted { reason });
                 }
             }));
@@ -419,15 +422,11 @@ impl CaptureShared {
                 let Some(capture) = weak_end.upgrade() else {
                     return;
                 };
-                let (active, reason) = {
-                    let mut state = capture.lock();
-                    state.pending_interruption = None;
-                    (
-                        !state.stopped && state.hardware.is_some(),
-                        state.last_interruption_reason,
-                    )
+                let (stopped, reason) = {
+                    let state = capture.lock();
+                    (state.stopped, state.last_interruption_reason)
                 };
-                if active {
+                if !stopped {
                     let resuming = capture.clone();
                     capture.worker.post(move || {
                         let still_active = {
@@ -698,23 +697,6 @@ impl CaptureHandle for AppleCapture {
     }
 
     fn on_previews_changed(&self) {
-        let pending = {
-            let mut state = self.shared.lock();
-            let reason = state.pending_interruption.take();
-            reason.filter(|_| {
-                if state.stopped {
-                    return false;
-                }
-                let Some(hardware) = state.hardware.as_ref() else {
-                    return false;
-                };
-                // SAFETY: `session` is live while held inside `SessionHardware`.
-                unsafe { hardware.session.isInterrupted() }
-            })
-        };
-        if let Some(reason) = pending {
-            (self.shared.observer)(BackendSessionEvent::Interrupted { reason });
-        }
         self.shared.sync_previews();
     }
 

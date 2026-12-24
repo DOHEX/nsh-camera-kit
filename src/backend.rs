@@ -344,6 +344,12 @@ pub(crate) fn install_global_backend(
     std::mem::replace(&mut *slot, backend)
 }
 
+#[cfg(test)]
+pub(crate) fn lock_global_backend_for_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub(crate) fn active_backend() -> Arc<dyn CameraBackend> {
     if !is_surface_supported() {
         return unavailable_backend();
