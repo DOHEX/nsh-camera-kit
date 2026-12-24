@@ -9,15 +9,15 @@ use nsh_platform_macos::{ComponentContext, Components, NativeComponent};
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{NSResponder, NSView};
-use objc2_av_foundation::{
-    AVCaptureVideoPreviewLayer, AVLayerVideoGravityResizeAspect,
-    AVLayerVideoGravityResizeAspectFill,
-};
-use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_av_foundation::AVCaptureVideoPreviewLayer;
+use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSSize};
-use objc2_quartz_core::{CALayer, CATransaction, CATransform3D, CATransform3DIdentity};
+use objc2_quartz_core::CALayer;
 
-use crate::apple::preview_registry::{self, PreviewBinding, SendSession};
+use crate::apple::preview_registry::{
+    self, PreviewBinding, SendSession, apply_preview_connection_mirror_and_pause,
+    apply_preview_layer_fit, sync_preview_layer_bounds, without_animation,
+};
 use crate::backend::PreviewViewId;
 use crate::geometry::CameraViewFit;
 use crate::view::CAMERA_VIEW_NATIVE_COMPONENT;
@@ -103,37 +103,12 @@ impl MacosCameraView {
     }
 
     fn sync_layer_geometry(&self) {
-        let bounds = self.bounds();
-        let layer_bounds = CGRect::new(CGPoint::ZERO, bounds.size);
-        let center = CGPoint::new(
-            bounds.origin.x + bounds.size.width * 0.5,
-            bounds.origin.y + bounds.size.height * 0.5,
-        );
-        without_animation(|| {
-            let layer = &self.ivars().preview_layer;
-            layer.setBounds(layer_bounds);
-            layer.setPosition(center);
-        });
+        sync_preview_layer_bounds(&self.ivars().preview_layer, self.bounds());
     }
 
     fn apply_fit(&self, fit: CameraViewFit) {
         self.ivars().fit.set(fit);
-        let gravity = match fit {
-            CameraViewFit::Contain => {
-                // SAFETY: `AVLayerVideoGravityResizeAspect` is a static framework constant.
-                unsafe { AVLayerVideoGravityResizeAspect }
-            }
-            _ => {
-                // SAFETY: `AVLayerVideoGravityResizeAspectFill` is a static framework constant.
-                unsafe { AVLayerVideoGravityResizeAspectFill }
-            }
-        };
-        if let Some(gravity) = gravity {
-            without_animation(|| {
-                // SAFETY: `gravity` is a valid `AVLayerVideoGravity` constant and `preview_layer` is live.
-                unsafe { self.ivars().preview_layer.setVideoGravity(gravity) };
-            });
-        }
+        apply_preview_layer_fit(&self.ivars().preview_layer, fit);
     }
 
     fn apply_mirrored(&self, mirrored: bool) {
@@ -174,41 +149,14 @@ impl MacosCameraView {
         // SAFETY: `layer` is a live `AVCaptureVideoPreviewLayer` owned by `self`.
         let connection = unsafe { layer.connection() };
         without_animation(|| {
-            if let Some(connection) = connection {
-                // SAFETY: `connection` is a live retained `AVCaptureConnection`.
-                let supports_mirror = unsafe { connection.isVideoMirroringSupported() };
-                if supports_mirror {
-                    // SAFETY: `connection` is live and `isVideoMirroringSupported()` returned true above.
-                    unsafe {
-                        connection.setAutomaticallyAdjustsVideoMirroring(false);
-                        connection.setVideoMirrored(mirrored);
-                    }
-                    // SAFETY: `CATransform3DIdentity` is a static immutable QuartzCore constant.
-                    layer.setTransform(unsafe { CATransform3DIdentity });
-                } else {
-                    let transform = if mirrored {
-                        CATransform3D::new_scale(-1.0, 1.0, 1.0)
-                    } else {
-                        // SAFETY: `CATransform3DIdentity` is a static immutable QuartzCore constant.
-                        unsafe { CATransform3DIdentity }
-                    };
-                    layer.setTransform(transform);
-                }
-                // SAFETY: `connection` is a live retained `AVCaptureConnection`.
-                unsafe { connection.setEnabled(!paused) };
-            } else {
-                // SAFETY: `CATransform3DIdentity` is a static immutable QuartzCore constant.
-                layer.setTransform(unsafe { CATransform3DIdentity });
-            }
+            apply_preview_connection_mirror_and_pause(
+                layer,
+                connection.as_deref(),
+                mirrored,
+                paused,
+            );
         });
     }
-}
-
-fn without_animation(update: impl FnOnce()) {
-    CATransaction::begin();
-    CATransaction::setDisableActions(true);
-    update();
-    CATransaction::commit();
 }
 
 struct MacosCameraViewComponent {

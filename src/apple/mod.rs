@@ -1,45 +1,45 @@
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod auth;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod capture;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod discovery;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod frames;
 pub(crate) mod mapping;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) mod preview_registry;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod worker;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use std::future::ready;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use std::sync::Arc;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use self::capture::AppleCapture;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use self::discovery::Cameras;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) use self::mapping::ApplePlatformPolicy;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::backend::{
     BackendFuture, BackendId, BackendSubscription, CameraBackend, CaptureHandle,
     CaptureStartRequest, DevicesObserver, FrameSink, SessionEventObserver,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::error::CameraError;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::types::{Authorization, CameraDevice};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) struct AppleBackend {
     backend_id: BackendId,
     policy: ApplePlatformPolicy,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 impl AppleBackend {
     pub(crate) fn backend(
         backend_id: BackendId,
@@ -49,7 +49,7 @@ impl AppleBackend {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 impl CameraBackend for AppleBackend {
     fn backend_id(&self) -> BackendId {
         self.backend_id
@@ -83,6 +83,6 @@ impl CameraBackend for AppleBackend {
         observer: SessionEventObserver,
         frames: FrameSink,
     ) -> BackendFuture<Result<Arc<dyn CaptureHandle>, CameraError>> {
-        AppleCapture::start(request, observer, frames)
+        AppleCapture::start(self.policy, request, observer, frames)
     }
 }

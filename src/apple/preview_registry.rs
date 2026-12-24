@@ -2,11 +2,23 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use objc2::rc::Retained;
-use objc2_av_foundation::AVCaptureSession;
+#[cfg(target_os = "ios")]
+use objc2_av_foundation::AVCaptureDevice;
+use objc2_av_foundation::{
+    AVCaptureConnection, AVCaptureSession, AVCaptureVideoPreviewLayer,
+    AVLayerVideoGravityResizeAspect, AVLayerVideoGravityResizeAspectFill,
+};
+use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_quartz_core::{CATransaction, CATransform3D, CATransform3DIdentity};
 
 use crate::backend::PreviewViewId;
+use crate::geometry::CameraViewFit;
+#[cfg(target_os = "ios")]
+use crate::types::CameraFacing;
 
 type ViewBindingNotifier = Arc<dyn Fn() + Send + Sync>;
+#[cfg(target_os = "ios")]
+pub(crate) type PreviewAngleCallback = Arc<dyn Fn(f64) + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct SendSession(Retained<AVCaptureSession>);
@@ -30,15 +42,55 @@ unsafe impl Send for SendSession {}
 // SAFETY: `AVCaptureSession` operations used through shared references are synchronized by AVFoundation.
 unsafe impl Sync for SendSession {}
 
+#[cfg(target_os = "ios")]
+#[derive(Clone)]
+pub(crate) struct SendDevice(Retained<AVCaptureDevice>);
+
+#[cfg(target_os = "ios")]
+impl SendDevice {
+    pub(crate) fn new(device: Retained<AVCaptureDevice>) -> Self {
+        Self(device)
+    }
+
+    pub(crate) fn as_device(&self) -> &AVCaptureDevice {
+        &self.0
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Retained::as_ptr(&self.0) == Retained::as_ptr(&other.0)
+    }
+}
+
+// SAFETY: `AVCaptureDevice` is thread-safe for reference counting and read-only observation via `AVCaptureDeviceRotationCoordinator`.
+#[cfg(target_os = "ios")]
+unsafe impl Send for SendDevice {}
+// SAFETY: `AVCaptureDevice` operations used through shared references are synchronized by AVFoundation.
+#[cfg(target_os = "ios")]
+unsafe impl Sync for SendDevice {}
+
 #[derive(Clone)]
 pub(crate) struct PreviewBinding {
     pub(crate) session: SendSession,
     pub(crate) paused: bool,
+    #[cfg(target_os = "ios")]
+    pub(crate) device: SendDevice,
+    #[cfg(target_os = "ios")]
+    pub(crate) facing: CameraFacing,
+    #[cfg(target_os = "ios")]
+    pub(crate) on_preview_angle: PreviewAngleCallback,
 }
 
 impl PreviewBinding {
     pub(crate) fn same_binding(&self, other: &Self) -> bool {
-        self.paused == other.paused && self.session.ptr_eq(&other.session)
+        let base = self.paused == other.paused && self.session.ptr_eq(&other.session);
+        #[cfg(target_os = "ios")]
+        {
+            base && self.device.ptr_eq(&other.device) && self.facing == other.facing
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            base
+        }
     }
 }
 
@@ -131,5 +183,77 @@ pub(crate) fn sync_capture_views(
     });
     for notifier in notifications {
         notifier();
+    }
+}
+
+pub(crate) fn without_animation(update: impl FnOnce()) {
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    update();
+    CATransaction::commit();
+}
+
+pub(crate) fn sync_preview_layer_bounds(layer: &AVCaptureVideoPreviewLayer, bounds: CGRect) {
+    let layer_bounds = CGRect::new(CGPoint::ZERO, bounds.size);
+    let center = CGPoint::new(
+        bounds.origin.x + bounds.size.width * 0.5,
+        bounds.origin.y + bounds.size.height * 0.5,
+    );
+    without_animation(|| {
+        layer.setBounds(layer_bounds);
+        layer.setPosition(center);
+    });
+}
+
+pub(crate) fn apply_preview_layer_fit(layer: &AVCaptureVideoPreviewLayer, fit: CameraViewFit) {
+    let gravity = match fit {
+        CameraViewFit::Contain => {
+            // SAFETY: `AVLayerVideoGravityResizeAspect` is a static framework constant.
+            unsafe { AVLayerVideoGravityResizeAspect }
+        }
+        CameraViewFit::Cover => {
+            // SAFETY: `AVLayerVideoGravityResizeAspectFill` is a static framework constant.
+            unsafe { AVLayerVideoGravityResizeAspectFill }
+        }
+    };
+    if let Some(gravity) = gravity {
+        without_animation(|| {
+            // SAFETY: `gravity` is a valid `AVLayerVideoGravity` constant and `layer` is live.
+            unsafe { layer.setVideoGravity(gravity) };
+        });
+    }
+}
+
+pub(crate) fn apply_preview_connection_mirror_and_pause(
+    layer: &AVCaptureVideoPreviewLayer,
+    connection: Option<&AVCaptureConnection>,
+    mirrored: bool,
+    paused: bool,
+) {
+    if let Some(connection) = connection {
+        // SAFETY: `connection` is a live `AVCaptureConnection`.
+        let supports_mirror = unsafe { connection.isVideoMirroringSupported() };
+        if supports_mirror {
+            // SAFETY: `connection` is live and `isVideoMirroringSupported()` returned true above.
+            unsafe {
+                connection.setAutomaticallyAdjustsVideoMirroring(false);
+                connection.setVideoMirrored(mirrored);
+            }
+            // SAFETY: `CATransform3DIdentity` is a static immutable QuartzCore constant.
+            layer.setTransform(unsafe { CATransform3DIdentity });
+        } else {
+            let transform = if mirrored {
+                CATransform3D::new_scale(-1.0, 1.0, 1.0)
+            } else {
+                // SAFETY: `CATransform3DIdentity` is a static immutable QuartzCore constant.
+                unsafe { CATransform3DIdentity }
+            };
+            layer.setTransform(transform);
+        }
+        // SAFETY: `connection` is a live `AVCaptureConnection`.
+        unsafe { connection.setEnabled(!paused) };
+    } else {
+        // SAFETY: `CATransform3DIdentity` is a static immutable QuartzCore constant.
+        layer.setTransform(unsafe { CATransform3DIdentity });
     }
 }

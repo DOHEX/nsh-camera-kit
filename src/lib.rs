@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "android")]
 mod android;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 mod apple;
 mod backend;
 mod camera;
@@ -12,6 +12,8 @@ mod fake;
 mod format;
 mod frame;
 mod geometry;
+#[cfg(target_os = "ios")]
+mod ios;
 #[cfg(any(target_os = "linux", test))]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -57,6 +59,11 @@ fn native(registry: &mut Registry) {
 #[native_components(android)]
 fn android_components(components: &nsh::Components) {
     android::register(components);
+}
+
+#[native_components(ios)]
+fn ios_components(components: &nsh_platform_ios::Components) {
+    ios::register(components);
 }
 
 #[native_components(linux)]

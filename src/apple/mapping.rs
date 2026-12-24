@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::error::CameraErrorKind;
-use crate::frame::{ColorRange, PixelFormatKind};
+use crate::frame::{ColorRange, PixelFormatKind, Rotation};
 use crate::types::{
     Authorization, CameraFacing, CameraFormat, InterruptionReason, Lens, StabilizationMode,
 };
@@ -29,9 +29,175 @@ const AV_ERROR_DEVICE_WAS_DISCONNECTED: isize = -11813;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApplePlatformPolicy {
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     MacOs,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     Ios,
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) const fn is_ios_capture_environment_supported(
+    is_simulator: bool,
+    is_mac_catalyst: bool,
+) -> bool {
+    !is_simulator && !is_mac_catalyst
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) enum IosInterfaceOrientation {
+    #[default]
+    Portrait,
+    PortraitUpsideDown,
+    LandscapeRight,
+    LandscapeLeft,
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+impl IosInterfaceOrientation {
+    pub(crate) const fn from_ui_interface_raw(raw: isize) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Portrait),
+            2 => Some(Self::PortraitUpsideDown),
+            3 => Some(Self::LandscapeRight),
+            4 => Some(Self::LandscapeLeft),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn to_u8(self) -> u8 {
+        match self {
+            Self::Portrait => 0,
+            Self::PortraitUpsideDown => 1,
+            Self::LandscapeRight => 2,
+            Self::LandscapeLeft => 3,
+        }
+    }
+
+    pub(crate) const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::PortraitUpsideDown,
+            2 => Self::LandscapeRight,
+            3 => Self::LandscapeLeft,
+            _ => Self::Portrait,
+        }
+    }
+
+    pub(crate) const fn av_video_orientation_raw(self) -> isize {
+        match self {
+            Self::Portrait => 1,
+            Self::PortraitUpsideDown => 2,
+            Self::LandscapeRight => 3,
+            Self::LandscapeLeft => 4,
+        }
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum IosDeviceOrientation {
+    Unknown,
+    Portrait,
+    PortraitUpsideDown,
+    LandscapeLeft,
+    LandscapeRight,
+    FaceUp,
+    FaceDown,
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+impl IosDeviceOrientation {
+    pub(crate) const fn from_ui_device_raw(raw: isize) -> Self {
+        match raw {
+            1 => Self::Portrait,
+            2 => Self::PortraitUpsideDown,
+            3 => Self::LandscapeLeft,
+            4 => Self::LandscapeRight,
+            5 => Self::FaceUp,
+            6 => Self::FaceDown,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) const fn interface_from_device_orientation(
+    device: IosDeviceOrientation,
+) -> Option<IosInterfaceOrientation> {
+    match device {
+        IosDeviceOrientation::Portrait => Some(IosInterfaceOrientation::Portrait),
+        IosDeviceOrientation::PortraitUpsideDown => {
+            Some(IosInterfaceOrientation::PortraitUpsideDown)
+        }
+        IosDeviceOrientation::LandscapeLeft => Some(IosInterfaceOrientation::LandscapeRight),
+        IosDeviceOrientation::LandscapeRight => Some(IosInterfaceOrientation::LandscapeLeft),
+        IosDeviceOrientation::Unknown
+        | IosDeviceOrientation::FaceUp
+        | IosDeviceOrientation::FaceDown => None,
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) const fn resolve_interface_orientation(
+    scene: Option<IosInterfaceOrientation>,
+    device: IosDeviceOrientation,
+    previous: IosInterfaceOrientation,
+) -> IosInterfaceOrientation {
+    if let Some(orientation) = scene {
+        return orientation;
+    }
+    if let Some(orientation) = interface_from_device_orientation(device) {
+        return orientation;
+    }
+    previous
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) const fn ios_video_rotation_angle(
+    orientation: IosInterfaceOrientation,
+    facing: CameraFacing,
+) -> u16 {
+    match facing {
+        CameraFacing::Back => match orientation {
+            IosInterfaceOrientation::Portrait => 90,
+            IosInterfaceOrientation::PortraitUpsideDown => 270,
+            IosInterfaceOrientation::LandscapeRight => 0,
+            IosInterfaceOrientation::LandscapeLeft => 180,
+        },
+        CameraFacing::Front => match orientation {
+            IosInterfaceOrientation::Portrait => 90,
+            IosInterfaceOrientation::PortraitUpsideDown => 270,
+            IosInterfaceOrientation::LandscapeRight => 180,
+            IosInterfaceOrientation::LandscapeLeft => 0,
+        },
+        CameraFacing::External | CameraFacing::Unknown => 0,
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn rotation_from_clockwise_degrees(degrees: f64) -> Rotation {
+    if !degrees.is_finite() {
+        return Rotation::Upright;
+    }
+    let normalized = degrees.rem_euclid(360.0);
+    let quarter_turns = ((normalized / 90.0).round() as i64).rem_euclid(4);
+    match quarter_turns {
+        1 => Rotation::Clockwise90,
+        2 => Rotation::Clockwise180,
+        3 => Rotation::Clockwise270,
+        _ => Rotation::Upright,
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn frame_rotation_for_preview_angle(
+    preview_angle: f64,
+    output_rotation: f64,
+) -> Rotation {
+    if !preview_angle.is_finite() || !output_rotation.is_finite() {
+        return Rotation::Upright;
+    }
+    rotation_from_clockwise_degrees(preview_angle - output_rotation)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +210,7 @@ pub(crate) enum RawAuthorizationStatus {
 }
 
 impl RawAuthorizationStatus {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub(crate) const fn from_raw(raw: isize) -> Self {
         match raw {
             0 => Self::NotDetermined,
@@ -212,7 +378,6 @@ fn ios_preferred_rear(
     let preferred_kinds = [
         AppleDeviceKind::BuiltInTriple,
         AppleDeviceKind::BuiltInDualWide,
-        AppleDeviceKind::BuiltInDual,
         AppleDeviceKind::BuiltInWideAngle,
     ];
     for kind in preferred_kinds {
@@ -886,5 +1051,681 @@ mod tests {
         assert_eq!(map_av_error_kind(-11814), CameraErrorKind::DeviceNotFound);
         assert_eq!(map_av_error_kind(-11852), CameraErrorKind::Denied);
         assert_eq!(map_av_error_kind(-11800), CameraErrorKind::Io);
+    }
+
+    #[test]
+    fn ios_environment_support_excludes_simulator_and_mac_catalyst() {
+        assert!(is_ios_capture_environment_supported(false, false));
+        assert!(!is_ios_capture_environment_supported(true, false));
+        assert!(!is_ios_capture_environment_supported(false, true));
+        assert!(!is_ios_capture_environment_supported(true, true));
+    }
+
+    #[test]
+    fn ios_default_selection_and_format_matching_prefer_multicam_and_allow_explicit_lenses() {
+        use crate::format::{CameraSessionConfig, select_camera_format};
+        use crate::types::CameraDevice;
+
+        let build_devices = |specs: &[(&str, AppleDeviceKind, ApplePosition)]| {
+            let candidates: Vec<DefaultCandidate> = specs
+                .iter()
+                .map(|(id, kind, position)| {
+                    let (facing, _) = classify_device(ApplePlatformPolicy::Ios, *kind, *position);
+                    DefaultCandidate {
+                        id: (*id).to_owned(),
+                        kind: *kind,
+                        facing,
+                    }
+                })
+                .collect();
+            let defaults = select_default_indices(
+                ApplePlatformPolicy::Ios,
+                &candidates,
+                specs.iter().find_map(|(id, kind, position)| {
+                    (*position == ApplePosition::Back && *kind == AppleDeviceKind::BuiltInWideAngle)
+                        .then_some(*id)
+                }),
+                specs.iter().find_map(|(id, _, position)| {
+                    (*position == ApplePosition::Front).then_some(*id)
+                }),
+            );
+            specs
+                .iter()
+                .enumerate()
+                .map(|(index, (id, kind, position))| {
+                    let (facing, lens) =
+                        classify_device(ApplePlatformPolicy::Ios, *kind, *position);
+                    CameraDevice::new(*id, *id, facing, lens)
+                        .with_default(defaults.contains(&index))
+                        .with_formats(vec![CameraFormat::new(1920, 1080, 15.0, 60.0)])
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let pro_devices = build_devices(&[
+            (
+                "rear-ultra-wide",
+                AppleDeviceKind::BuiltInUltraWide,
+                ApplePosition::Back,
+            ),
+            (
+                "rear-wide",
+                AppleDeviceKind::BuiltInWideAngle,
+                ApplePosition::Back,
+            ),
+            (
+                "rear-telephoto",
+                AppleDeviceKind::BuiltInTelephoto,
+                ApplePosition::Back,
+            ),
+            (
+                "rear-dual-wide",
+                AppleDeviceKind::BuiltInDualWide,
+                ApplePosition::Back,
+            ),
+            (
+                "rear-dual",
+                AppleDeviceKind::BuiltInDual,
+                ApplePosition::Back,
+            ),
+            (
+                "rear-triple",
+                AppleDeviceKind::BuiltInTriple,
+                ApplePosition::Back,
+            ),
+            (
+                "front-wide",
+                AppleDeviceKind::BuiltInWideAngle,
+                ApplePosition::Front,
+            ),
+        ]);
+        let default_ids: Vec<&str> = pro_devices
+            .iter()
+            .filter(|device| device.is_default)
+            .map(|device| device.id.as_str())
+            .collect();
+        assert_eq!(default_ids, vec!["rear-triple", "front-wide"]);
+
+        let default_selected = select_camera_format(&pro_devices, &CameraSessionConfig::new())
+            .expect("default camera resolves");
+        assert_eq!(default_selected.device.id, "rear-triple");
+        assert_eq!(default_selected.device.lens, Lens::MultiCam);
+
+        for (lens, expected_id) in [
+            (Lens::UltraWide, "rear-ultra-wide"),
+            (Lens::Wide, "rear-wide"),
+            (Lens::Telephoto, "rear-telephoto"),
+        ] {
+            let chosen = select_camera_format(
+                &pro_devices,
+                &CameraSessionConfig::new()
+                    .with_facing(CameraFacing::Back)
+                    .with_lens(lens),
+            )
+            .expect("physical lens resolves");
+            assert_eq!(chosen.device.id, expected_id);
+        }
+
+        let explicit_wide = select_camera_format(
+            &pro_devices,
+            &CameraSessionConfig::new().with_device_id("rear-wide"),
+        )
+        .expect("explicit device id resolves");
+        assert_eq!(explicit_wide.device.id, "rear-wide");
+
+        let dual_wide_devices = build_devices(&[
+            (
+                "rear-wide",
+                AppleDeviceKind::BuiltInWideAngle,
+                ApplePosition::Back,
+            ),
+            (
+                "rear-dual-wide",
+                AppleDeviceKind::BuiltInDualWide,
+                ApplePosition::Back,
+            ),
+            (
+                "rear-dual",
+                AppleDeviceKind::BuiltInDual,
+                ApplePosition::Back,
+            ),
+        ]);
+        let dual_default = select_camera_format(&dual_wide_devices, &CameraSessionConfig::new())
+            .expect("dual-wide resolves");
+        assert_eq!(dual_default.device.id, "rear-dual-wide");
+        assert_eq!(dual_default.device.lens, Lens::MultiCam);
+
+        let dual_tele_devices = build_devices(&[
+            (
+                "rear-wide",
+                AppleDeviceKind::BuiltInWideAngle,
+                ApplePosition::Back,
+            ),
+            (
+                "rear-dual",
+                AppleDeviceKind::BuiltInDual,
+                ApplePosition::Back,
+            ),
+        ]);
+        let dual_tele_default =
+            select_camera_format(&dual_tele_devices, &CameraSessionConfig::new())
+                .expect("wide fallback resolves over wide+tele dual");
+        assert_eq!(dual_tele_default.device.id, "rear-wide");
+        assert_eq!(dual_tele_default.device.lens, Lens::Wide);
+        let explicit_dual_tele = select_camera_format(
+            &dual_tele_devices,
+            &CameraSessionConfig::new()
+                .with_facing(CameraFacing::Back)
+                .with_lens(Lens::MultiCam),
+        )
+        .expect("explicit dual multi-cam remains selectable");
+        assert_eq!(explicit_dual_tele.device.id, "rear-dual");
+
+        let wide_only_devices = build_devices(&[
+            (
+                "rear-wide",
+                AppleDeviceKind::BuiltInWideAngle,
+                ApplePosition::Back,
+            ),
+            (
+                "front-ultra-wide",
+                AppleDeviceKind::BuiltInUltraWide,
+                ApplePosition::Front,
+            ),
+        ]);
+        let wide_default = select_camera_format(&wide_only_devices, &CameraSessionConfig::new())
+            .expect("wide fallback resolves");
+        assert_eq!(wide_default.device.id, "rear-wide");
+        assert_eq!(wide_default.device.lens, Lens::Wide);
+        assert!(wide_only_devices[1].is_default);
+    }
+
+    #[test]
+    fn all_six_avfoundation_interruption_reason_codes_map_cleanly() {
+        assert_eq!(map_interruption_reason(1), InterruptionReason::Background);
+        assert_eq!(
+            map_interruption_reason(2),
+            InterruptionReason::InUseByAnotherClient
+        );
+        assert_eq!(
+            map_interruption_reason(3),
+            InterruptionReason::InUseByAnotherClient
+        );
+        assert_eq!(map_interruption_reason(4), InterruptionReason::System);
+        assert_eq!(map_interruption_reason(5), InterruptionReason::System);
+        assert_eq!(map_interruption_reason(6), InterruptionReason::System);
+        assert_eq!(map_interruption_reason(0), InterruptionReason::Unknown);
+        assert_eq!(map_interruption_reason(7), InterruptionReason::Unknown);
+    }
+
+    #[test]
+    fn ios_orientation_conversions_invert_device_landscape_and_preserve_previous_when_flat() {
+        assert_eq!(
+            IosInterfaceOrientation::from_ui_interface_raw(1),
+            Some(IosInterfaceOrientation::Portrait)
+        );
+        assert_eq!(
+            IosInterfaceOrientation::from_ui_interface_raw(2),
+            Some(IosInterfaceOrientation::PortraitUpsideDown)
+        );
+        assert_eq!(
+            IosInterfaceOrientation::from_ui_interface_raw(3),
+            Some(IosInterfaceOrientation::LandscapeRight)
+        );
+        assert_eq!(
+            IosInterfaceOrientation::from_ui_interface_raw(4),
+            Some(IosInterfaceOrientation::LandscapeLeft)
+        );
+        assert_eq!(IosInterfaceOrientation::from_ui_interface_raw(0), None);
+        assert_eq!(IosInterfaceOrientation::from_ui_interface_raw(99), None);
+
+        for orientation in [
+            IosInterfaceOrientation::Portrait,
+            IosInterfaceOrientation::PortraitUpsideDown,
+            IosInterfaceOrientation::LandscapeRight,
+            IosInterfaceOrientation::LandscapeLeft,
+        ] {
+            assert_eq!(
+                IosInterfaceOrientation::from_u8(orientation.to_u8()),
+                orientation
+            );
+        }
+        assert_eq!(
+            IosInterfaceOrientation::from_u8(255),
+            IosInterfaceOrientation::Portrait
+        );
+
+        assert_eq!(
+            IosInterfaceOrientation::Portrait.av_video_orientation_raw(),
+            1
+        );
+        assert_eq!(
+            IosInterfaceOrientation::PortraitUpsideDown.av_video_orientation_raw(),
+            2
+        );
+        assert_eq!(
+            IosInterfaceOrientation::LandscapeRight.av_video_orientation_raw(),
+            3
+        );
+        assert_eq!(
+            IosInterfaceOrientation::LandscapeLeft.av_video_orientation_raw(),
+            4
+        );
+
+        assert_eq!(
+            interface_from_device_orientation(IosDeviceOrientation::from_ui_device_raw(1)),
+            Some(IosInterfaceOrientation::Portrait)
+        );
+        assert_eq!(
+            interface_from_device_orientation(IosDeviceOrientation::from_ui_device_raw(2)),
+            Some(IosInterfaceOrientation::PortraitUpsideDown)
+        );
+        assert_eq!(
+            interface_from_device_orientation(IosDeviceOrientation::from_ui_device_raw(3)),
+            Some(IosInterfaceOrientation::LandscapeRight)
+        );
+        assert_eq!(
+            interface_from_device_orientation(IosDeviceOrientation::from_ui_device_raw(4)),
+            Some(IosInterfaceOrientation::LandscapeLeft)
+        );
+        assert_eq!(
+            interface_from_device_orientation(IosDeviceOrientation::from_ui_device_raw(0)),
+            None
+        );
+        assert_eq!(
+            interface_from_device_orientation(IosDeviceOrientation::from_ui_device_raw(5)),
+            None
+        );
+        assert_eq!(
+            interface_from_device_orientation(IosDeviceOrientation::from_ui_device_raw(6)),
+            None
+        );
+        assert_eq!(
+            interface_from_device_orientation(IosDeviceOrientation::from_ui_device_raw(99)),
+            None
+        );
+
+        assert_eq!(
+            resolve_interface_orientation(
+                Some(IosInterfaceOrientation::LandscapeLeft),
+                IosDeviceOrientation::Portrait,
+                IosInterfaceOrientation::PortraitUpsideDown,
+            ),
+            IosInterfaceOrientation::LandscapeLeft
+        );
+        assert_eq!(
+            resolve_interface_orientation(
+                None,
+                IosDeviceOrientation::LandscapeLeft,
+                IosInterfaceOrientation::Portrait,
+            ),
+            IosInterfaceOrientation::LandscapeRight
+        );
+        assert_eq!(
+            resolve_interface_orientation(
+                None,
+                IosDeviceOrientation::FaceUp,
+                IosInterfaceOrientation::LandscapeLeft,
+            ),
+            IosInterfaceOrientation::LandscapeLeft
+        );
+    }
+
+    #[test]
+    fn ios_rotation_angles_and_frame_rotations_cover_all_facings_and_offsets() {
+        use crate::frame::Rotation;
+
+        let back_cases = [
+            (IosInterfaceOrientation::Portrait, 90, Rotation::Clockwise90),
+            (
+                IosInterfaceOrientation::PortraitUpsideDown,
+                270,
+                Rotation::Clockwise270,
+            ),
+            (
+                IosInterfaceOrientation::LandscapeRight,
+                0,
+                Rotation::Upright,
+            ),
+            (
+                IosInterfaceOrientation::LandscapeLeft,
+                180,
+                Rotation::Clockwise180,
+            ),
+        ];
+        for (orientation, expected_angle, expected_rotation) in back_cases {
+            assert_eq!(
+                ios_video_rotation_angle(orientation, CameraFacing::Back),
+                expected_angle
+            );
+            assert_eq!(
+                frame_rotation_for_preview_angle(
+                    f64::from(ios_video_rotation_angle(orientation, CameraFacing::Back)),
+                    0.0,
+                ),
+                expected_rotation
+            );
+        }
+
+        let front_cases = [
+            (IosInterfaceOrientation::Portrait, 90, Rotation::Clockwise90),
+            (
+                IosInterfaceOrientation::PortraitUpsideDown,
+                270,
+                Rotation::Clockwise270,
+            ),
+            (
+                IosInterfaceOrientation::LandscapeRight,
+                180,
+                Rotation::Clockwise180,
+            ),
+            (IosInterfaceOrientation::LandscapeLeft, 0, Rotation::Upright),
+        ];
+        for (orientation, expected_angle, expected_rotation) in front_cases {
+            assert_eq!(
+                ios_video_rotation_angle(orientation, CameraFacing::Front),
+                expected_angle
+            );
+            assert_eq!(
+                frame_rotation_for_preview_angle(
+                    f64::from(ios_video_rotation_angle(orientation, CameraFacing::Front)),
+                    0.0,
+                ),
+                expected_rotation
+            );
+        }
+
+        for facing in [CameraFacing::External, CameraFacing::Unknown] {
+            for orientation in [
+                IosInterfaceOrientation::Portrait,
+                IosInterfaceOrientation::PortraitUpsideDown,
+                IosInterfaceOrientation::LandscapeRight,
+                IosInterfaceOrientation::LandscapeLeft,
+            ] {
+                assert_eq!(ios_video_rotation_angle(orientation, facing), 0);
+                assert_eq!(
+                    frame_rotation_for_preview_angle(
+                        f64::from(ios_video_rotation_angle(orientation, facing)),
+                        0.0,
+                    ),
+                    Rotation::Upright
+                );
+            }
+        }
+
+        assert_eq!(rotation_from_clockwise_degrees(0.0), Rotation::Upright);
+        assert_eq!(rotation_from_clockwise_degrees(90.0), Rotation::Clockwise90);
+        assert_eq!(
+            rotation_from_clockwise_degrees(180.0),
+            Rotation::Clockwise180
+        );
+        assert_eq!(
+            rotation_from_clockwise_degrees(270.0),
+            Rotation::Clockwise270
+        );
+        assert_eq!(
+            rotation_from_clockwise_degrees(-90.0),
+            Rotation::Clockwise270
+        );
+        assert_eq!(
+            rotation_from_clockwise_degrees(450.0),
+            Rotation::Clockwise90
+        );
+        assert_eq!(rotation_from_clockwise_degrees(360.0), Rotation::Upright);
+        assert_eq!(rotation_from_clockwise_degrees(f64::NAN), Rotation::Upright);
+        assert_eq!(
+            rotation_from_clockwise_degrees(f64::INFINITY),
+            Rotation::Upright
+        );
+
+        assert_eq!(
+            frame_rotation_for_preview_angle(90.0, 180.0),
+            Rotation::Clockwise270
+        );
+        assert_eq!(
+            frame_rotation_for_preview_angle(270.0, 180.0),
+            Rotation::Clockwise90
+        );
+        assert_eq!(
+            frame_rotation_for_preview_angle(180.0, 180.0),
+            Rotation::Upright
+        );
+        assert_eq!(
+            frame_rotation_for_preview_angle(0.0, 180.0),
+            Rotation::Clockwise180
+        );
+        assert_eq!(
+            frame_rotation_for_preview_angle(f64::NAN, 180.0),
+            Rotation::Upright
+        );
+        assert_eq!(
+            frame_rotation_for_preview_angle(90.0, f64::INFINITY),
+            Rotation::Upright
+        );
+    }
+
+    #[test]
+    fn ios_worked_corner_geometry_matches_back_and_front_orientations() {
+        use crate::geometry::{CameraViewFit, CameraViewMirror, FramePoint, ViewfinderGeometry};
+
+        let cases = [
+            (
+                CameraFacing::Back,
+                CameraViewMirror::Auto,
+                IosInterfaceOrientation::Portrait,
+                (200.0, 400.0),
+                (200.0, 0.0),
+            ),
+            (
+                CameraFacing::Back,
+                CameraViewMirror::Auto,
+                IosInterfaceOrientation::PortraitUpsideDown,
+                (200.0, 400.0),
+                (0.0, 400.0),
+            ),
+            (
+                CameraFacing::Back,
+                CameraViewMirror::Auto,
+                IosInterfaceOrientation::LandscapeRight,
+                (400.0, 200.0),
+                (0.0, 0.0),
+            ),
+            (
+                CameraFacing::Back,
+                CameraViewMirror::Auto,
+                IosInterfaceOrientation::LandscapeLeft,
+                (400.0, 200.0),
+                (400.0, 200.0),
+            ),
+            (
+                CameraFacing::Front,
+                CameraViewMirror::Auto,
+                IosInterfaceOrientation::Portrait,
+                (200.0, 400.0),
+                (0.0, 0.0),
+            ),
+            (
+                CameraFacing::Front,
+                CameraViewMirror::Auto,
+                IosInterfaceOrientation::PortraitUpsideDown,
+                (200.0, 400.0),
+                (200.0, 400.0),
+            ),
+            (
+                CameraFacing::Front,
+                CameraViewMirror::Auto,
+                IosInterfaceOrientation::LandscapeRight,
+                (400.0, 200.0),
+                (0.0, 200.0),
+            ),
+            (
+                CameraFacing::Front,
+                CameraViewMirror::Auto,
+                IosInterfaceOrientation::LandscapeLeft,
+                (400.0, 200.0),
+                (400.0, 0.0),
+            ),
+            (
+                CameraFacing::Front,
+                CameraViewMirror::Off,
+                IosInterfaceOrientation::Portrait,
+                (200.0, 400.0),
+                (200.0, 0.0),
+            ),
+            (
+                CameraFacing::Front,
+                CameraViewMirror::Off,
+                IosInterfaceOrientation::PortraitUpsideDown,
+                (200.0, 400.0),
+                (0.0, 400.0),
+            ),
+            (
+                CameraFacing::Front,
+                CameraViewMirror::Off,
+                IosInterfaceOrientation::LandscapeRight,
+                (400.0, 200.0),
+                (400.0, 200.0),
+            ),
+            (
+                CameraFacing::Front,
+                CameraViewMirror::Off,
+                IosInterfaceOrientation::LandscapeLeft,
+                (400.0, 200.0),
+                (0.0, 0.0),
+            ),
+        ];
+
+        for (facing, mirror, orientation, (view_w, view_h), (expected_x, expected_y)) in cases {
+            let rotation = frame_rotation_for_preview_angle(
+                f64::from(ios_video_rotation_angle(orientation, facing)),
+                0.0,
+            );
+            let mirrored = mirror.resolve(Some(facing));
+            let geo = ViewfinderGeometry::new(
+                view_w,
+                view_h,
+                400,
+                200,
+                rotation,
+                CameraViewFit::Contain,
+                mirrored,
+            )
+            .expect("geometry is valid");
+            let origin = geo
+                .frame_to_view(FramePoint::new(0.0, 0.0))
+                .expect("origin projects");
+            assert!(
+                (origin.x - expected_x).abs() <= 1e-6 && (origin.y - expected_y).abs() <= 1e-6,
+                "{facing:?} {mirror:?} {orientation:?}: expected ({expected_x}, {expected_y}), got {origin:?}"
+            );
+            let bottom_right = geo
+                .frame_to_view(FramePoint::new(400.0, 200.0))
+                .expect("bottom right projects");
+            assert!(
+                (bottom_right.x - (view_w - expected_x)).abs() <= 1e-6
+                    && (bottom_right.y - (view_h - expected_y)).abs() <= 1e-6,
+                "{facing:?} {mirror:?} {orientation:?}: unexpected bottom-right {bottom_right:?}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn ios_orientation_geometry_preserves_aspect_mirroring_and_round_trips(
+            orientation in proptest::prop_oneof![
+                proptest::prelude::Just(IosInterfaceOrientation::Portrait),
+                proptest::prelude::Just(IosInterfaceOrientation::PortraitUpsideDown),
+                proptest::prelude::Just(IosInterfaceOrientation::LandscapeRight),
+                proptest::prelude::Just(IosInterfaceOrientation::LandscapeLeft),
+            ],
+            facing in proptest::prop_oneof![
+                proptest::prelude::Just(CameraFacing::Back),
+                proptest::prelude::Just(CameraFacing::Front),
+            ],
+            fit in proptest::prop_oneof![
+                proptest::prelude::Just(crate::geometry::CameraViewFit::Cover),
+                proptest::prelude::Just(crate::geometry::CameraViewFit::Contain),
+            ],
+            mirror in proptest::prop_oneof![
+                proptest::prelude::Just(crate::geometry::CameraViewMirror::Auto),
+                proptest::prelude::Just(crate::geometry::CameraViewMirror::On),
+                proptest::prelude::Just(crate::geometry::CameraViewMirror::Off),
+            ],
+            view_width in 20.0_f64..2000.0,
+            view_height in 20.0_f64..2000.0,
+            frame_height in 16_u32..1080,
+            extra_width in 1_u32..2000,
+            u in 0.0_f64..=1.0,
+            v in 0.0_f64..=1.0,
+        ) {
+            use crate::geometry::{CameraViewFit, CameraViewMirror, ViewPoint, ViewfinderGeometry};
+            use crate::types::NormalizedPoint;
+
+            let frame_width = frame_height + extra_width;
+            let rotation = frame_rotation_for_preview_angle(
+                f64::from(ios_video_rotation_angle(orientation, facing)),
+                0.0,
+            );
+            let mirrored = mirror.resolve(Some(facing));
+            if mirror == CameraViewMirror::Auto {
+                proptest::prop_assert_eq!(mirrored, facing == CameraFacing::Front);
+            }
+
+            let geo = ViewfinderGeometry::new(
+                view_width,
+                view_height,
+                frame_width,
+                frame_height,
+                rotation,
+                fit,
+                mirrored,
+            ).unwrap();
+            let (upright_w, upright_h) = geo.upright_frame_size();
+            match orientation {
+                IosInterfaceOrientation::Portrait
+                | IosInterfaceOrientation::PortraitUpsideDown => {
+                    proptest::prop_assert!(upright_h > upright_w);
+                }
+                IosInterfaceOrientation::LandscapeRight
+                | IosInterfaceOrientation::LandscapeLeft => {
+                    proptest::prop_assert!(upright_w > upright_h);
+                }
+            }
+
+            let norm = NormalizedPoint::new(u, v);
+            let view_pt = geo.normalized_to_view(norm).unwrap();
+            let norm_back = geo.view_to_normalized(view_pt).unwrap();
+            proptest::prop_assert!((norm.x - norm_back.x).abs() <= 1e-6);
+            proptest::prop_assert!((norm.y - norm_back.y).abs() <= 1e-6);
+
+            let frame_pt = geo.normalized_to_frame(norm).unwrap();
+            let view_from_frame = geo.frame_to_view(frame_pt).unwrap();
+            let frame_back = geo.view_to_frame(view_from_frame).unwrap();
+            proptest::prop_assert!((frame_pt.x - frame_back.x).abs() <= 1e-3);
+            proptest::prop_assert!((frame_pt.y - frame_back.y).abs() <= 1e-3);
+
+            let sample_view = ViewPoint::new(u * view_width, v * view_height);
+            let round_trip_view = geo
+                .normalized_to_view(geo.view_to_normalized(sample_view).unwrap())
+                .unwrap();
+            proptest::prop_assert!((sample_view.x - round_trip_view.x).abs() <= 1e-3);
+            proptest::prop_assert!((sample_view.y - round_trip_view.y).abs() <= 1e-3);
+
+            let rect = geo.content_rect;
+            match fit {
+                CameraViewFit::Cover => {
+                    proptest::prop_assert!(rect.x <= 1e-6);
+                    proptest::prop_assert!(rect.y <= 1e-6);
+                    proptest::prop_assert!(rect.x + rect.width >= view_width - 1e-6);
+                    proptest::prop_assert!(rect.y + rect.height >= view_height - 1e-6);
+                }
+                CameraViewFit::Contain => {
+                    proptest::prop_assert!(rect.x >= -1e-6);
+                    proptest::prop_assert!(rect.y >= -1e-6);
+                    proptest::prop_assert!(rect.x + rect.width <= view_width + 1e-6);
+                    proptest::prop_assert!(rect.y + rect.height <= view_height + 1e-6);
+                }
+            }
+        }
     }
 }
