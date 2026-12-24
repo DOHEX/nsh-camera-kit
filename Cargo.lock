@@ -1452,14 +1452,15 @@ dependencies = [
 name = "nsh-camera-kit"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "log",
+ "ndk-context",
  "ndk-sys",
  "nsh-core",
  "nsh-engine",
  "nsh-platform-android",
  "nsh-testing",
  "proptest",
- "serde_json",
 ]
 
 [[package]]

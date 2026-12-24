@@ -70,6 +70,7 @@ jobs:
           export AR_x86_64_linux_android="$ndk/llvm-ar"
           cargo clippy --target aarch64-linux-android --locked -- -D warnings
           cargo clippy --target x86_64-linux-android --locked -- -D warnings
+          cargo clippy --manifest-path examples/android-camera/ext/camera-probe/Cargo.toml --target aarch64-linux-android --locked -- -D warnings
           android/check-link.sh aarch64-linux-android
           android/check-link.sh x86_64-linux-android
       - run: android/build-aar.sh --check
@@ -93,15 +94,15 @@ jobs:
       - uses: jdx/mise-action@v5
       - uses: actions/cache@v6
         with:
-          path: examples/android-spike/.nsh
-          key: android-spike-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: android-spike-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('mise.toml') }}-
-      - name: Package the spike app and inspect its merged manifest
-        working-directory: examples/android-spike
+          path: examples/android-camera/.nsh
+          key: android-camera-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock', 'examples/android-camera/ext/camera-probe/Cargo.lock') }}
+          restore-keys: android-camera-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('mise.toml') }}-
+      - name: Package the Android example app and inspect its merged manifest
+        working-directory: examples/android-camera
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           nsh package --target android --abi x86_64
-          ../../android/check-apk-manifest.sh ".nsh/out/Camera Kit Android Spike.apk"
+          ../../android/check-apk-manifest.sh ".nsh/out/Camera Kit Android.apk"
       - uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34

@@ -15,6 +15,8 @@ Walking skeleton for NSH `0.10.x`:
   `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`, `ERR_PERMISSION_UNDECLARED`, `ERR_UNSUPPORTED`)
   in Rust and via `CameraErrorCodes` in TSX, along with `#[non_exhaustive]` Rust error
   types (`CameraError`, `CameraErrorKind`).
+- Captures on Android in pure Rust through NDK Camera2 (`libcamera2ndk`, `AImageReader`) and
+  previews `CameraView` in a stock `TextureView`, with no Java sources (ADR 0004).
 - Degrades deterministically on unsupported targets (Web, GPUI, TUI, and unconfigured
   headless runs), resolving `Camera.available()` to `false` without panicking.
 

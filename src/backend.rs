@@ -277,9 +277,22 @@ fn global_backend_slot() -> &'static RwLock<Option<Arc<dyn CameraBackend>>> {
     GLOBAL_BACKEND.get_or_init(|| RwLock::new(None))
 }
 
-fn default_backend() -> Arc<dyn CameraBackend> {
-    static DEFAULT: OnceLock<Arc<dyn CameraBackend>> = OnceLock::new();
-    DEFAULT.get_or_init(|| Arc::new(UnavailableBackend)).clone()
+fn unavailable_backend() -> Arc<dyn CameraBackend> {
+    static UNAVAILABLE: OnceLock<Arc<dyn CameraBackend>> = OnceLock::new();
+    UNAVAILABLE
+        .get_or_init(|| Arc::new(UnavailableBackend))
+        .clone()
+}
+
+#[cfg(target_os = "android")]
+fn platform_backend() -> Arc<dyn CameraBackend> {
+    static PLATFORM: OnceLock<Arc<dyn CameraBackend>> = OnceLock::new();
+    PLATFORM.get_or_init(crate::android::backend).clone()
+}
+
+#[cfg(not(target_os = "android"))]
+fn platform_backend() -> Arc<dyn CameraBackend> {
+    unavailable_backend()
 }
 
 pub(crate) fn install_global_backend(
@@ -293,7 +306,7 @@ pub(crate) fn install_global_backend(
 
 pub(crate) fn active_backend() -> Arc<dyn CameraBackend> {
     if !is_surface_supported() {
-        return default_backend();
+        return unavailable_backend();
     }
     if let Some(scoped) = engine_context::<ScopedBackend>() {
         return scoped.backend.clone();
@@ -305,7 +318,7 @@ pub(crate) fn active_backend() -> Arc<dyn CameraBackend> {
     {
         return installed;
     }
-    default_backend()
+    platform_backend()
 }
 
 pub(crate) fn is_surface_supported() -> bool {

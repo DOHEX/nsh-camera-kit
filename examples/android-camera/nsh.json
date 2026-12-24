@@ -1,0 +1,14 @@
+{
+  "name": "Camera Kit Android",
+  "id": "dev.dohex.camerakit.android",
+  "version": "0.1.0",
+  "build": 1,
+  "dependencies": {
+    "nsh-camera-kit": {
+      "path": "../.."
+    },
+    "camera-probe": {
+      "path": "ext/camera-probe"
+    }
+  }
+}

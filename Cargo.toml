@@ -24,9 +24,10 @@ nsh-core = "0.10"
 
 [target.'cfg(target_os = "android")'.dependencies]
 nsh-platform-android = { version = "0.10", default-features = false }
+libc = "0.2"
+ndk-context = "0.1"
 ndk-sys = { version = "0.6", features = ["media", "nativewindow"] }
 log = "0.4"
-serde_json = "1"
 
 [dev-dependencies]
 nsh-core = { version = "0.10", features = ["declarations"] }
