@@ -72,6 +72,7 @@ struct ActiveInterruption {
     resume_state: CameraSessionState,
     from_background: bool,
     reconfigure_on_resume: bool,
+    recovering_reason: Option<InterruptionReason>,
 }
 
 impl ActiveInterruption {
@@ -80,6 +81,7 @@ impl ActiveInterruption {
             resume_state,
             from_background,
             reconfigure_on_resume: false,
+            recovering_reason: None,
         }
     }
 }
@@ -315,6 +317,17 @@ impl SessionData {
         self.state == CameraSessionState::Running
             && self.capture_token == Some(capture_token)
             && self.pausing_generation != Some(self.generation)
+    }
+
+    fn pending_target_state(
+        &self,
+        generation: u64,
+        fallback: CameraSessionState,
+    ) -> CameraSessionState {
+        self.pending_switch
+            .as_ref()
+            .filter(|pending| pending.generation == generation)
+            .map_or(fallback, |pending| pending.target_state)
     }
 
     fn update_controls(
@@ -1414,6 +1427,8 @@ impl CameraSession {
                 my_gen: u64,
                 config: CameraSessionConfig,
                 resume_state: CameraSessionState,
+                reason: InterruptionReason,
+                released: ReleasedHardware,
             },
             UpdateActive {
                 current_state: CameraSessionState,
@@ -1445,19 +1460,35 @@ impl CameraSession {
                     }
                 }
                 CameraSessionState::Interrupted => {
-                    let resume_now = !config.pause_in_background
+                    let resume_bg = !config.pause_in_background
                         && data.interruption.is_some_and(|i| i.from_background);
+                    let recovering_reason = data
+                        .interruption
+                        .and_then(|i| i.recovering_reason)
+                        .or_else(|| resume_bg.then_some(InterruptionReason::Background));
                     data.config = config.clone();
-                    if resume_now {
+                    if let Some(reason) = recovering_reason {
                         let resume_state = data
                             .interruption
                             .map_or(CameraSessionState::Running, |i| i.resume_state);
+                        if let Some(interruption) = data.interruption.as_mut() {
+                            interruption.recovering_reason = Some(reason);
+                            interruption.reconfigure_on_resume = false;
+                        }
                         data.generation = data.generation.wrapping_add(1);
                         let my_gen = data.generation;
+                        let released = ReleasedHardware {
+                            capture: data.take_capture(),
+                            lease: data.lease.take(),
+                            device_subscription: data.device_subscription.take(),
+                            pending_switch: data.pending_switch.take(),
+                        };
                         ConfigurePlan::ResumeBackground {
                             my_gen,
                             config,
                             resume_state,
+                            reason,
+                            released,
                         }
                     } else {
                         if let Some(interruption) = data.interruption.as_mut() {
@@ -1497,15 +1528,13 @@ impl CameraSession {
                     my_gen,
                     config,
                     resume_state,
+                    reason,
+                    released,
                 } => {
+                    released.release_async().await;
                     self.ensure_lifecycle_watcher();
                     return self
-                        .start_for_generation(
-                            my_gen,
-                            config,
-                            resume_state,
-                            Some(InterruptionReason::Background),
-                        )
+                        .start_for_generation(my_gen, config, resume_state, Some(reason))
                         .await;
                 }
                 ConfigurePlan::UpdateActive {
@@ -1650,18 +1679,50 @@ impl CameraSession {
         ) {
             let devices = backend.devices().await;
             let _ = select_camera_format(&devices, &next_config)?;
-            let mut data = self.inner.lock_data();
-            if data.state == CameraSessionState::Closed {
-                return Err(closed_error());
-            }
-            if data.generation != current_gen {
-                return Err(superseded_error());
-            }
-            data.config = next_config;
-            if data.state == CameraSessionState::Interrupted
-                && let Some(interruption) = data.interruption.as_mut()
-            {
-                interruption.reconfigure_on_resume = true;
+            let restart_recovery = {
+                let mut data = self.inner.lock_data();
+                if data.state == CameraSessionState::Closed {
+                    return Err(closed_error());
+                }
+                if data.generation != current_gen {
+                    return Err(superseded_error());
+                }
+                data.config = next_config.clone();
+                if data.state == CameraSessionState::Interrupted
+                    && let Some(interruption) = data.interruption.as_mut()
+                {
+                    if let Some(reason) = interruption.recovering_reason {
+                        let resume_state = interruption.resume_state;
+                        interruption.reconfigure_on_resume = false;
+                        data.generation = data.generation.wrapping_add(1);
+                        let my_gen = data.generation;
+                        let released = ReleasedHardware {
+                            capture: data.take_capture(),
+                            lease: data.lease.take(),
+                            device_subscription: data.device_subscription.take(),
+                            pending_switch: data.pending_switch.take(),
+                        };
+                        Some((my_gen, resume_state, reason, released))
+                    } else {
+                        interruption.reconfigure_on_resume = true;
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((my_gen, resume_state, reason, released)) = restart_recovery {
+                released.release_async().await;
+                self.ensure_lifecycle_watcher();
+                return self
+                    .start_for_generation_with_backend(
+                        backend,
+                        my_gen,
+                        next_config,
+                        resume_state,
+                        Some(reason),
+                    )
+                    .await;
             }
             return Ok(());
         }
@@ -2092,11 +2153,7 @@ impl CameraSession {
                     match data.state {
                         CameraSessionState::Running | CameraSessionState::Paused => {
                             let previous = data.state;
-                            let resume_state = data
-                                .pending_switch
-                                .as_ref()
-                                .filter(|pending| pending.generation == data.generation)
-                                .map_or(previous, |pending| pending.target_state);
+                            let resume_state = data.pending_target_state(data.generation, previous);
                             data.generation = data.generation.wrapping_add(1);
                             data.state = CameraSessionState::Interrupted;
                             data.interruption = Some(ActiveInterruption::new(resume_state, true));
@@ -2179,16 +2236,19 @@ impl CameraSession {
                     if data.state != CameraSessionState::Interrupted {
                         return;
                     }
-                    let Some(active) = data.interruption else {
+                    let Some(active) = data.interruption.as_mut() else {
                         return;
                     };
                     if !active.from_background {
                         return;
                     }
+                    let resume_state = active.resume_state;
+                    active.recovering_reason = Some(InterruptionReason::Background);
+                    active.reconfigure_on_resume = false;
                     data.generation = data.generation.wrapping_add(1);
                     let my_gen = data.generation;
                     let config = data.config.clone();
-                    Some((my_gen, config, active.resume_state))
+                    Some((my_gen, config, resume_state))
                 };
                 if let Some((my_gen, config, resume_state)) = resume {
                     let _ = self
@@ -2520,11 +2580,7 @@ impl CameraSession {
                     capture.stop_sync();
                     return Err(superseded_error());
                 }
-                let desired_state = data
-                    .pending_switch
-                    .as_ref()
-                    .filter(|pending| pending.generation == my_gen)
-                    .map_or(target_state, |pending| pending.target_state);
+                let desired_state = data.pending_target_state(my_gen, target_state);
                 desired_state == CameraSessionState::Paused
             };
             if desired_paused == applied_paused {
@@ -2583,11 +2639,7 @@ impl CameraSession {
             }
             data.generation = data.generation.wrapping_add(1);
             let my_gen = data.generation;
-            let initial_target = data
-                .pending_switch
-                .as_ref()
-                .filter(|pending| pending.generation == expected_gen)
-                .map_or(target_state, |pending| pending.target_state);
+            let initial_target = data.pending_target_state(expected_gen, target_state);
             data.watched_device_id = Some(resolved.device.id.clone());
             data.backend = Some(backend.clone());
             let old_released = ReleasedHardware {
@@ -2630,11 +2682,7 @@ impl CameraSession {
                     capture.stop_sync();
                     return Err(superseded_error());
                 }
-                let desired_state = data
-                    .pending_switch
-                    .as_ref()
-                    .filter(|pending| pending.generation == my_gen)
-                    .map_or(target_state, |pending| pending.target_state);
+                let desired_state = data.pending_target_state(my_gen, target_state);
                 let desired_paused = desired_state == CameraSessionState::Paused;
                 if desired_paused != applied_paused {
                     Some(desired_paused)
@@ -3007,6 +3055,10 @@ fn handle_backend_event(
                         observers: data.snapshot_observers(),
                     }
                 } else if active.reconfigure_on_resume {
+                    if let Some(interruption) = data.interruption.as_mut() {
+                        interruption.reconfigure_on_resume = false;
+                        interruption.recovering_reason = Some(reason);
+                    }
                     data.generation = data.generation.wrapping_add(1);
                     let my_gen = data.generation;
                     let config = data.config.clone();

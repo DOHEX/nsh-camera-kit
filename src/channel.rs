@@ -2,8 +2,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::rc::Rc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::task::{Poll, Waker};
 use std::thread::LocalKey;
 
@@ -188,17 +188,27 @@ impl Drop for ActiveDeliveryGuard {
     }
 }
 
+struct SyncDeliveryState<T> {
+    queue: VecDeque<T>,
+    delivering: bool,
+    cancelled: bool,
+}
+
 pub(crate) struct SyncDelivery<T> {
-    cancelled: AtomicBool,
-    deliver_lock: Mutex<()>,
+    state: Mutex<SyncDeliveryState<T>>,
+    idle: Condvar,
     listener: Box<dyn Fn(T) + Send + Sync>,
 }
 
 impl<T> SyncDelivery<T> {
     pub(crate) fn new(listener: impl Fn(T) + Send + Sync + 'static) -> Self {
         Self {
-            cancelled: AtomicBool::new(false),
-            deliver_lock: Mutex::new(()),
+            state: Mutex::new(SyncDeliveryState {
+                queue: VecDeque::new(),
+                delivering: false,
+                cancelled: false,
+            }),
+            idle: Condvar::new(),
             listener: Box::new(listener),
         }
     }
@@ -208,29 +218,62 @@ impl<T> SyncDelivery<T> {
     }
 
     pub(crate) fn emit(&self, item: T) {
-        if self.cancelled.load(Ordering::Acquire) {
-            return;
-        }
-        let _lock = self
-            .deliver_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.cancelled.load(Ordering::Acquire) {
-            return;
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.cancelled {
+                return;
+            }
+            state.queue.push_back(item);
+            if state.delivering {
+                return;
+            }
+            state.delivering = true;
         }
         let _active = ActiveDeliveryGuard::enter(self.token());
-        (self.listener)(item);
+        loop {
+            let next = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.cancelled {
+                    state.queue.clear();
+                    state.delivering = false;
+                    self.idle.notify_all();
+                    return;
+                }
+                match state.queue.pop_front() {
+                    Some(item) => item,
+                    None => {
+                        state.delivering = false;
+                        self.idle.notify_all();
+                        return;
+                    }
+                }
+            };
+            (self.listener)(next);
+        }
     }
 
     pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
         let token = self.token();
         let is_reentrant = ACTIVE_SYNC_DELIVERIES.with(|stack| stack.borrow().contains(&token));
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.cancelled = true;
+        state.queue.clear();
         if !is_reentrant {
-            let _lock = self
-                .deliver_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while state.delivering {
+                state = self
+                    .idle
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
         }
     }
 }

@@ -73,8 +73,10 @@ fn run_with_fake_camera() -> Result<(), CameraError> {
 
     let roi_slot = Arc::new(Mutex::new(RoiWorkerSlot::new(160, 120)));
     let dropped_frames = Arc::new(AtomicUsize::new(0));
+    let native_luma_seen = Arc::new(AtomicUsize::new(0));
     let roi_for_callback = roi_slot.clone();
     let dropped_for_callback = dropped_frames.clone();
+    let native_luma_for_callback = native_luma_seen.clone();
 
     let frame_sub = session.on_frame(move |frame| {
         let Ok(mut slot) = roi_for_callback.try_lock() else {
@@ -93,21 +95,13 @@ fn run_with_fake_camera() -> Result<(), CameraError> {
         if slot.luma.len() < needed {
             return;
         }
-        let has_native_luma = frame.luma_plane().is_some();
+        if frame.luma_plane().is_some() {
+            native_luma_for_callback.fetch_add(1, Ordering::Relaxed);
+        }
         if frame.crop_luma_into(rect, &mut slot.luma[..needed]).is_ok() {
             let sum: u64 = slot.luma[..needed].iter().map(|&v| u64::from(v)).sum();
             slot.mean_luma = (sum / needed as u64) as u8;
             slot.processed_frames += 1;
-            if slot.processed_frames == 1 {
-                println!(
-                    "first frame {}x{} native_luma={has_native_luma} roi={}x{} mean_luma={}",
-                    frame.width(),
-                    frame.height(),
-                    crop_w,
-                    crop_h,
-                    slot.mean_luma,
-                );
-            }
         }
     });
 
@@ -135,6 +129,14 @@ fn run_with_fake_camera() -> Result<(), CameraError> {
         let slot = roi_slot.lock().unwrap();
         assert_eq!(slot.processed_frames, 1);
         assert_eq!(slot.mean_luma, 140);
+        println!(
+            "processed={} native_luma={} roi={}x{} mean_luma={}",
+            slot.processed_frames,
+            native_luma_seen.load(Ordering::Relaxed) > 0,
+            slot.width,
+            slot.height,
+            slot.mean_luma,
+        );
     }
     assert_eq!(dropped_frames.load(Ordering::Relaxed), 0);
 

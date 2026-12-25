@@ -315,3 +315,41 @@ fn event_subscription_is_send_and_sync_and_typed_sync_helpers_receive_cross_thre
     assert_eq!(interrupts.lock().unwrap().len(), 2);
     block_on_ready(session.close());
 }
+
+#[test]
+fn sync_callback_reentrant_event_does_not_deadlock_and_preserves_order() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.install();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let seen = Arc::new(Mutex::new(Vec::<CameraSessionState>::new()));
+    let seen_cb = seen.clone();
+    let reentrant_fake = fake.clone();
+    let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let triggered_cb = triggered.clone();
+
+    let _sub = session.on_state_sync(move |ev| {
+        seen_cb.lock().unwrap().push(ev.state);
+        if ev.state == CameraSessionState::Interrupted
+            && !triggered_cb.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            reentrant_fake.end_interruption(InterruptionReason::System);
+        }
+    });
+
+    block_on_ready(session.start()).unwrap();
+    fake.inject_interruption(InterruptionReason::System);
+
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            CameraSessionState::Starting,
+            CameraSessionState::Running,
+            CameraSessionState::Interrupted,
+            CameraSessionState::Running,
+        ]
+    );
+    block_on_ready(session.close());
+}

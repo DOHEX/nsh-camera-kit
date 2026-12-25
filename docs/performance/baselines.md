@@ -76,7 +76,7 @@ For each configuration (**Detached** and **Attached**):
 
 ### Environment & Revision
 
-- **Base revision**: `5cf488c` (branch `DOHEX/implement-issues-28-32`, with `benches/frame_pipeline.rs` added for `#30`)
+- **Measured revision**: `52ae99d` (on branch `DOHEX/implement-issues-28-32`, built on `origin/main` `5cf488c` + `#28`/`#29`/`#32` fixes `19ee349` + `benches/frame_pipeline.rs`)
 - **Date**: 2026-12-25
 - **Toolchain**: `rustc 1.100.1 (20ddd0171 2026-11-25)` (`rust-toolchain.toml` pinned)
 - **Host OS**: `Linux 7.4.0-rc4-1-cachyos-rc x86_64`

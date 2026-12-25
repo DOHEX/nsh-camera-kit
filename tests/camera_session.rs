@@ -1930,3 +1930,105 @@ fn switch_device_during_system_interruption_reports_enoent_or_ebusy_and_releases
 
     block_on_ready(session.close());
 }
+
+#[test]
+fn pause_then_resume_overlapping_deferred_switch_settles_running_with_live_capture() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let delivered_cb = delivered.clone();
+    let _frame_sub = session.on_frame(move |_| {
+        delivered_cb.fetch_add(1, Ordering::Relaxed);
+    });
+    let pixels = [9u8; 16];
+    let frame = tiny_bgra_frame(&pixels);
+
+    block_on_ready(session.start()).unwrap();
+    fake.set_defer_starts(true);
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    let mut switch_fut = Box::pin(session.switch_device("fake-front"));
+    assert!(matches!(switch_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+    let mut pause_fut = Box::pin(session.pause());
+    assert!(matches!(pause_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+    let mut resume_fut = Box::pin(session.resume());
+    assert!(matches!(resume_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(
+        pause_fut.as_mut().poll(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+
+    assert!(fake.complete_next_start());
+    assert!(matches!(
+        switch_fut.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(matches!(
+        resume_fut.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(
+        session.device().as_ref().map(|d| d.id.as_str()),
+        Some("fake-front")
+    );
+    let captures = fake.active_captures();
+    assert_eq!(captures.len(), 1);
+    assert_eq!(captures[0].device_id, "fake-front");
+    assert!(!captures[0].paused);
+    assert_eq!(fake.push_frame("fake-front", &frame), 1);
+    assert_eq!(delivered.load(Ordering::Relaxed), 1);
+
+    block_on_ready(session.close());
+}
+
+#[test]
+fn switch_device_during_in_flight_system_interruption_recovery_supersedes_stale_device() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    block_on_ready(session.start()).unwrap();
+    fake.inject_interruption(InterruptionReason::System);
+    block_on_ready(session.switch_device("fake-front")).unwrap();
+
+    fake.set_defer_starts(true);
+    fake.end_interruption(InterruptionReason::System);
+    assert_eq!(session.state(), CameraSessionState::Interrupted);
+    assert_eq!(fake.pending_start_count(), 1);
+
+    fake.set_defer_starts(false);
+    block_on_ready(session.switch_device("fake-back")).unwrap();
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(
+        session.device().as_ref().map(|d| d.id.as_str()),
+        Some("fake-back")
+    );
+
+    assert!(fake.complete_next_start());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while fake.active_captures().len() != 1 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    let captures = fake.active_captures();
+    assert_eq!(captures.len(), 1);
+    assert_eq!(captures[0].device_id, "fake-back");
+
+    let front_probe = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-front"));
+    block_on_ready(front_probe.start()).unwrap();
+    block_on_ready(front_probe.stop()).unwrap();
+
+    block_on_ready(session.close());
+}

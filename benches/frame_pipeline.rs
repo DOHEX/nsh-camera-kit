@@ -204,7 +204,13 @@ fn summarize_samples(
     }
 }
 
-fn bench_minimal_lend(input: &SyntheticNv12, warmup: usize, iterations: usize) -> BenchResult {
+fn run_bench(
+    label: &'static str,
+    input: &SyntheticNv12,
+    warmup: usize,
+    iterations: usize,
+    consumer: impl Fn(&Frame<'_>) -> u64 + Send + Sync + 'static,
+) -> BenchResult {
     let (fake, session) = start_fake_session(input.width, input.height);
     let delivered = Arc::new(AtomicUsize::new(0));
     let digest = Arc::new(AtomicU64::new(0));
@@ -212,16 +218,7 @@ fn bench_minimal_lend(input: &SyntheticNv12, warmup: usize, iterations: usize) -
     let digest_cb = digest.clone();
 
     let _sub = session.on_frame(move |frame| {
-        let luma = frame.luma_plane().expect("NV12 exposes luma plane");
-        let data = luma.data();
-        let first = u64::from(data[0]);
-        let last = u64::from(data[(frame.height() as usize - 1) * luma.row_stride()]);
-        let acc = black_box(
-            u64::from(frame.width())
-                .wrapping_add(u64::from(frame.height()))
-                .wrapping_add(first)
-                .wrapping_add(last),
-        );
+        let acc = black_box(consumer(frame));
         digest_cb.fetch_add(acc, Ordering::Relaxed);
         delivered_cb.fetch_add(1, Ordering::Relaxed);
     });
@@ -251,33 +248,32 @@ fn bench_minimal_lend(input: &SyntheticNv12, warmup: usize, iterations: usize) -
         let _guard = fake.enter();
         block_on_ready(session.close());
     }
-    summarize_samples("lend_minimal_consumer", &mut samples, total, checksum)
+    summarize_samples(label, &mut samples, total, checksum)
+}
+
+fn bench_minimal_lend(input: &SyntheticNv12, warmup: usize, iterations: usize) -> BenchResult {
+    run_bench(
+        "lend_minimal_consumer",
+        input,
+        warmup,
+        iterations,
+        |frame| {
+            let luma = frame.luma_plane().expect("NV12 exposes luma plane");
+            let data = luma.data();
+            let first = u64::from(data[0]);
+            let last = u64::from(data[(frame.height() as usize - 1) * luma.row_stride()]);
+            u64::from(frame.width())
+                .wrapping_add(u64::from(frame.height()))
+                .wrapping_add(first)
+                .wrapping_add(last)
+        },
+    )
 }
 
 fn bench_luma_crop(input: &SyntheticNv12, warmup: usize, iterations: usize) -> BenchResult {
-    let (fake, session) = start_fake_session(input.width, input.height);
     let rect = input.centered_crop();
     let expected_sum = input.expected_crop_checksum(rect);
     let expected_bytes = (rect.width * rect.height) as usize;
-
-    let delivered = Arc::new(AtomicUsize::new(0));
-    let digest = Arc::new(AtomicU64::new(0));
-    let delivered_cb = delivered.clone();
-    let digest_cb = digest.clone();
-    let dst = std::sync::Mutex::new(vec![0u8; expected_bytes]);
-
-    let _sub = session.on_frame(move |frame| {
-        let mut buf = dst.lock().unwrap();
-        frame
-            .crop_luma_into(rect, &mut buf)
-            .expect("fixed luma crop succeeds");
-        let probe = u64::from(buf[0])
-            .wrapping_add(u64::from(buf[expected_bytes / 2]))
-            .wrapping_add(u64::from(buf[expected_bytes - 1]));
-        let _ = black_box(buf.as_slice());
-        digest_cb.fetch_add(black_box(probe), Ordering::Relaxed);
-        delivered_cb.fetch_add(1, Ordering::Relaxed);
-    });
 
     let mut verify_buf = vec![0u8; expected_bytes];
     input
@@ -287,56 +283,28 @@ fn bench_luma_crop(input: &SyntheticNv12, warmup: usize, iterations: usize) -> B
     let actual_sum: u64 = verify_buf.iter().map(|&b| u64::from(b)).sum();
     assert_eq!(actual_sum, expected_sum);
 
-    for idx in 0..warmup {
-        let frame = input.frame(Duration::from_millis(idx as u64));
-        assert_eq!(fake.push_frame("bench-camera", &frame), 1);
-    }
-
-    delivered.store(0, Ordering::Relaxed);
-    digest.store(0, Ordering::Relaxed);
-    let mut samples = Vec::with_capacity(iterations);
-    let total_start = Instant::now();
-    for idx in 0..iterations {
-        let frame = input.frame(Duration::from_micros(idx as u64 * 16_667));
-        let start = Instant::now();
-        let count = fake.push_frame("bench-camera", black_box(&frame));
-        samples.push(start.elapsed());
-        assert_eq!(count, 1);
-    }
-    let total = total_start.elapsed();
-
-    assert_eq!(delivered.load(Ordering::Relaxed), iterations);
-    let checksum = black_box(digest.load(Ordering::Relaxed));
-    assert_ne!(checksum, 0);
-    {
-        let _guard = fake.enter();
-        block_on_ready(session.close());
-    }
-    summarize_samples("lend_and_luma_crop", &mut samples, total, checksum)
+    let dst = std::sync::Mutex::new(vec![0u8; expected_bytes]);
+    run_bench(
+        "lend_and_luma_crop",
+        input,
+        warmup,
+        iterations,
+        move |frame| {
+            let mut buf = dst.lock().unwrap();
+            frame
+                .crop_luma_into(rect, &mut buf)
+                .expect("fixed luma crop succeeds");
+            let probe = u64::from(buf[0])
+                .wrapping_add(u64::from(buf[expected_bytes / 2]))
+                .wrapping_add(u64::from(buf[expected_bytes - 1]));
+            let _ = black_box(buf.as_slice());
+            probe
+        },
+    )
 }
 
 fn bench_full_rgba(input: &SyntheticNv12, warmup: usize, iterations: usize) -> BenchResult {
-    let (fake, session) = start_fake_session(input.width, input.height);
     let expected_bytes = (input.width as usize) * (input.height as usize) * 4;
-
-    let delivered = Arc::new(AtomicUsize::new(0));
-    let digest = Arc::new(AtomicU64::new(0));
-    let delivered_cb = delivered.clone();
-    let digest_cb = digest.clone();
-    let dst = std::sync::Mutex::new(vec![0u8; expected_bytes]);
-
-    let _sub = session.on_frame(move |frame| {
-        let mut buf = dst.lock().unwrap();
-        frame
-            .rgba_into(&mut buf)
-            .expect("full-frame RGBA conversion succeeds");
-        let probe = u64::from(buf[0])
-            .wrapping_add(u64::from(buf[expected_bytes / 2]))
-            .wrapping_add(u64::from(buf[expected_bytes - 1]));
-        let _ = black_box(buf.as_slice());
-        digest_cb.fetch_add(black_box(probe), Ordering::Relaxed);
-        delivered_cb.fetch_add(1, Ordering::Relaxed);
-    });
 
     let mut verify_buf = vec![0u8; expected_bytes];
     input
@@ -346,32 +314,24 @@ fn bench_full_rgba(input: &SyntheticNv12, warmup: usize, iterations: usize) -> B
     assert_eq!(verify_buf[3], 255);
     assert_eq!(verify_buf[expected_bytes - 1], 255);
 
-    for idx in 0..warmup {
-        let frame = input.frame(Duration::from_millis(idx as u64));
-        assert_eq!(fake.push_frame("bench-camera", &frame), 1);
-    }
-
-    delivered.store(0, Ordering::Relaxed);
-    digest.store(0, Ordering::Relaxed);
-    let mut samples = Vec::with_capacity(iterations);
-    let total_start = Instant::now();
-    for idx in 0..iterations {
-        let frame = input.frame(Duration::from_micros(idx as u64 * 16_667));
-        let start = Instant::now();
-        let count = fake.push_frame("bench-camera", black_box(&frame));
-        samples.push(start.elapsed());
-        assert_eq!(count, 1);
-    }
-    let total = total_start.elapsed();
-
-    assert_eq!(delivered.load(Ordering::Relaxed), iterations);
-    let checksum = black_box(digest.load(Ordering::Relaxed));
-    assert_ne!(checksum, 0);
-    {
-        let _guard = fake.enter();
-        block_on_ready(session.close());
-    }
-    summarize_samples("lend_and_full_rgba", &mut samples, total, checksum)
+    let dst = std::sync::Mutex::new(vec![0u8; expected_bytes]);
+    run_bench(
+        "lend_and_full_rgba",
+        input,
+        warmup,
+        iterations,
+        move |frame| {
+            let mut buf = dst.lock().unwrap();
+            frame
+                .rgba_into(&mut buf)
+                .expect("full-frame RGBA conversion succeeds");
+            let probe = u64::from(buf[0])
+                .wrapping_add(u64::from(buf[expected_bytes / 2]))
+                .wrapping_add(u64::from(buf[expected_bytes - 1]));
+            let _ = black_box(buf.as_slice());
+            probe
+        },
+    )
 }
 
 fn print_suite(input: &SyntheticNv12, config: &BenchConfig) {
