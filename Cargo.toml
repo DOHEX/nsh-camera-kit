@@ -124,6 +124,24 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
     "objc2-quartz-core",
 ] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+log = "0.4"
+nsh-platform-windows = { version = "0.11", default-features = false }
+windows = { version = "0.62", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_DirectShow",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+] }
+windows-core = "0.62"
+windows-numerics = "0.3"
+
 [dev-dependencies]
 nsh-core = { version = "0.11", features = ["declarations"] }
 nsh-engine = { version = "0.11", default-features = false }
