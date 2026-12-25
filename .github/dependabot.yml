@@ -14,16 +14,35 @@ updates:
           - "*"
 
   - package-ecosystem: cargo
-    directories:
-      - /
-      - /examples/android-camera/ext/camera-probe
+    directory: /
     schedule:
       interval: weekly
       day: monday
     commit-message:
       prefix: chore
       include: scope
+    ignore:
+      - dependency-name: windows
+        versions:
+          - ">= 0.63"
+      - dependency-name: windows-core
+        versions:
+          - ">= 0.63"
+      - dependency-name: windows-numerics
+        versions:
+          - ">= 0.4"
     groups:
+      nsh:
+        patterns:
+          - "nsh-*"
+      objc2:
+        patterns:
+          - "objc2*"
+          - "block2"
+          - "dispatch2"
+      windows:
+        patterns:
+          - "windows*"
       cargo-minor-patch:
         update-types:
           - minor
