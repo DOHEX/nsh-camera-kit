@@ -35,7 +35,8 @@ change of the minor version (`0.1` → `0.2`) may break, a patch release does no
   (`viewToNormalized`, `viewToNormalizedClamped`, `normalizedToView`, `viewToFrame`,
   `frameToView`, `containsViewPoint`, `frameRectToView`, `viewRectToFrame`, `uprightFrameSize`),
   added `ViewfinderGeometry::view_rect_to_frame` in Rust, and exposed public per-platform
-  `register_*_components` helpers for downstream `nshm` crates such as `nsh-scanner`.
+  `register_*_components` helpers for standalone Rust hosts, embedding apps, and explicit
+  forwarding.
 - Complete Phase 1 demo app (`examples/camera-demo`) with design system foundations, responsive
   desktop/mobile controls, tap-to-focus reticle via `ViewfinderGeometry`, full headless `nsh test`
   coverage, and physical-device verification checklist (`docs/testing/device-verification-checklist.md`).

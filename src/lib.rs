@@ -57,29 +57,29 @@ fn native(registry: &mut Registry) {
         .fake(FAKE_NAME, fake::registered_fake());
 }
 
-/// Registers `nsh-camera-kit`'s Android native preview component so downstream `nshm` crates
-/// can forward `#[native_components(android)]` when apps depend only on the downstream crate.
+/// Registers `nsh-camera-kit`'s Android native preview component for embedding apps,
+/// custom Rust hosts, or explicit forwarding.
 #[cfg(target_os = "android")]
 pub fn register_android_components(components: &nsh::Components) {
     android::register(components);
 }
 
-/// Registers `nsh-camera-kit`'s iOS native preview component so downstream `nshm` crates
-/// can forward `#[native_components(ios)]` when apps depend only on the downstream crate.
+/// Registers `nsh-camera-kit`'s iOS native preview component for embedding apps,
+/// custom Rust hosts, or explicit forwarding.
 #[cfg(target_os = "ios")]
 pub fn register_ios_components(components: &nsh_platform_ios::Components) {
     ios::register(components);
 }
 
-/// Registers `nsh-camera-kit`'s Linux native preview component so downstream `nshm` crates
-/// can forward `#[native_components(linux)]` when apps depend only on the downstream crate.
+/// Registers `nsh-camera-kit`'s Linux native preview component for standalone `cargo run`
+/// Rust hosts, embedding apps, or explicit forwarding.
 #[cfg(target_os = "linux")]
 pub fn register_linux_components(components: &nsh_platform_linux::Components) {
     linux::register(components);
 }
 
-/// Registers `nsh-camera-kit`'s macOS native preview component so downstream `nshm` crates
-/// can forward `#[native_components(macos)]` when apps depend only on the downstream crate.
+/// Registers `nsh-camera-kit`'s macOS native preview component for standalone `cargo run`
+/// Rust hosts, embedding apps, or explicit forwarding.
 #[cfg(target_os = "macos")]
 pub fn register_macos_components(components: &nsh_platform_macos::Components) {
     macos::register(components);

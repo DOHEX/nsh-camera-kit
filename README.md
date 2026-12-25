@@ -19,10 +19,11 @@ controls, coordinate projection, and live frame lending to Rust consumers.
   restarting hardware, and bidirectional coordinate projection (`viewToNormalized`,
   `normalizedToView`, `viewToFrame`, `frameToView`, `frameRectToView`, `viewRectToFrame`) in
   both Rust and TSX.
-- **Downstream `nshm` composition**: exposes per-platform native component registration helpers
-  (`register_android_components`, `register_ios_components`, `register_linux_components`,
-  `register_macos_components`) so downstream crates (such as `nsh-scanner`) can build on top of
-  `nsh-camera-kit` without duplicating platform capture or preview layers.
+- **Custom host & downstream `nshm` composition**: supports transitive `nsh.json` linking for
+  downstream `nshm` crates (such as `nsh-scanner`) and exposes per-platform native component
+  registration helpers (`register_android_components`, `register_ios_components`,
+  `register_linux_components`, `register_macos_components`) for standalone `cargo run` Rust hosts
+  and native apps embedding NSH.
 - **Platform backends**:
   - **Android**: pure Rust NDK Camera2 (`libcamera2ndk`, `AImageReader`) + stock `TextureView`
     with zero Java sources (ADR 0004) and a code-free manifest-only AAR.
