@@ -146,7 +146,7 @@ impl AppleCapture {
             observer,
             previews: request.previews.clone(),
             preferred_pixel_format: request.pixel_format.clone(),
-            paused: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(request.paused)),
             rotation: Arc::new(AtomicU8::new(rotation_to_u8(Rotation::Upright))),
             #[cfg(target_os = "ios")]
             output_rotation_degrees: OnceLock::new(),

@@ -161,7 +161,7 @@ impl WindowsCaptureHandle {
         frames: FrameSink,
     ) -> Result<Arc<dyn CaptureHandle>, CameraError> {
         let capture_id = CaptureId::new(NEXT_CAPTURE_ID.fetch_add(1, Ordering::Relaxed));
-        let paused = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(request.paused));
         let stopped = Arc::new(AtomicBool::new(false));
         let initial_preference = request.pixel_format.get();
         let applied_preference = Arc::new(AtomicU8::new(encode_pixel_format_preference(
@@ -690,6 +690,7 @@ mod tests {
                 format: CameraFormat::new(1280, 720, 15.0, 30.0),
                 fps: 30.0,
                 stabilization: StabilizationMode::Off,
+                paused: false,
                 pixel_format: preferred.clone(),
                 previews,
             },
