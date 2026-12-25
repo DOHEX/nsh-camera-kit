@@ -1,6 +1,10 @@
+use nsh_core::element::{
+    Arg, Class, Instance, JsHost, JsIn, JsOwned, JsValue, PropError, Ret, TsTypes, class,
+};
 use nsh_core::prelude::{JsObject, PropEnum};
 
 use crate::error::{CameraError, CameraErrorKind};
+use crate::format::Resolution;
 use crate::frame::{FrameRect, Rotation};
 use crate::types::{CameraFacing, NormalizedPoint};
 
@@ -101,7 +105,7 @@ impl FramePoint {
 
 /// Bidirectional coordinate mapping between `CameraView` logical points, normalized sensor
 /// coordinates (`0..1`), and raw Frame pixel coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, JsObject)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct ViewfinderGeometry {
     /// Laid-out width of the `CameraView` in logical points.
@@ -283,23 +287,42 @@ impl ViewfinderGeometry {
             self.frame_to_view(FramePoint::new(x0, y1))?,
             self.frame_to_view(FramePoint::new(x1, y1))?,
         ];
-        let min_x = corners
-            .iter()
-            .map(|corner| corner.x)
-            .fold(f64::INFINITY, f64::min);
-        let max_x = corners
-            .iter()
-            .map(|corner| corner.x)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let min_y = corners
-            .iter()
-            .map(|corner| corner.y)
-            .fold(f64::INFINITY, f64::min);
-        let max_y = corners
-            .iter()
-            .map(|corner| corner.y)
-            .fold(f64::NEG_INFINITY, f64::max);
+        let (min_x, max_x, min_y, max_y) =
+            bounds_of_corners(corners.map(|corner| (corner.x, corner.y)));
         Some(ViewRect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+    }
+
+    /// Projects a [`ViewRect`] in `CameraView` logical points into a clamped raw [`FrameRect`]
+    /// covering the intersecting frame pixels, or `None` when empty or outside the frame.
+    pub fn view_rect_to_frame(&self, rect: ViewRect) -> Option<FrameRect> {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !is_positive_finite(rect.width)
+            || !is_positive_finite(rect.height)
+            || !self.has_valid_frame()
+        {
+            return None;
+        }
+        let x0 = rect.x;
+        let y0 = rect.y;
+        let x1 = rect.x + rect.width;
+        let y1 = rect.y + rect.height;
+        let corners = [
+            self.view_to_frame(ViewPoint::new(x0, y0))?,
+            self.view_to_frame(ViewPoint::new(x1, y0))?,
+            self.view_to_frame(ViewPoint::new(x0, y1))?,
+            self.view_to_frame(ViewPoint::new(x1, y1))?,
+        ];
+        let (min_x, max_x, min_y, max_y) =
+            bounds_of_corners(corners.map(|corner| (corner.x, corner.y)));
+        let max_w = f64::from(self.frame_width);
+        let max_h = f64::from(self.frame_height);
+        let left = min_x.floor().clamp(0.0, max_w) as u32;
+        let top = min_y.floor().clamp(0.0, max_h) as u32;
+        let right = max_x.ceil().clamp(0.0, max_w) as u32;
+        let bottom = max_y.ceil().clamp(0.0, max_h) as u32;
+        (right > left && bottom > top)
+            .then(|| FrameRect::new(left, top, right - left, bottom - top))
     }
 
     fn has_valid_frame(&self) -> bool {
@@ -327,6 +350,20 @@ impl ViewfinderGeometry {
 
 fn is_positive_finite(value: f64) -> bool {
     value.is_finite() && value > 0.0
+}
+
+fn bounds_of_corners(corners: [(f64, f64); 4]) -> (f64, f64, f64, f64) {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (x, y) in corners {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    (min_x, max_x, min_y, max_y)
 }
 
 const fn upright_dimensions(width: u32, height: u32, rotation: Rotation) -> (u32, u32) {
@@ -375,5 +412,147 @@ fn unrotate_normalized(ux: f64, uy: f64, rotation: Rotation) -> (f64, f64) {
         Rotation::Clockwise90 => (uy, 1.0 - ux),
         Rotation::Clockwise180 => (1.0 - ux, 1.0 - uy),
         Rotation::Clockwise270 => (1.0 - uy, ux),
+    }
+}
+
+pub(crate) mod js {
+    use super::*;
+
+    /// Bidirectional coordinate mapping between `CameraView` logical points, normalized sensor
+    /// coordinates (`0..1`), and raw Frame pixel coordinates.
+    #[class(interface)]
+    pub struct ViewfinderGeometry {
+        pub(super) inner: super::ViewfinderGeometry,
+    }
+
+    impl ViewfinderGeometry {
+        pub(super) const fn new(inner: super::ViewfinderGeometry) -> Self {
+            Self { inner }
+        }
+    }
+
+    #[class]
+    impl ViewfinderGeometry {
+        /// Laid-out width of the `CameraView` in logical points.
+        #[getter]
+        pub fn view_width(&self) -> f64 {
+            self.inner.view_width
+        }
+
+        /// Laid-out height of the `CameraView` in logical points.
+        #[getter]
+        pub fn view_height(&self) -> f64 {
+            self.inner.view_height
+        }
+
+        /// Raw captured frame width in pixels before `rotation`.
+        #[getter]
+        pub fn frame_width(&self) -> u32 {
+            self.inner.frame_width
+        }
+
+        /// Raw captured frame height in pixels before `rotation`.
+        #[getter]
+        pub fn frame_height(&self) -> u32 {
+            self.inner.frame_height
+        }
+
+        /// Clockwise rotation applied to stand the raw frame upright on screen.
+        #[getter]
+        pub fn rotation(&self) -> Rotation {
+            self.inner.rotation
+        }
+
+        /// Active `CameraViewFit` mode used to place the upright frame inside the view.
+        #[getter]
+        pub fn fit(&self) -> CameraViewFit {
+            self.inner.fit
+        }
+
+        /// Whether the upright preview is horizontally mirrored.
+        #[getter]
+        pub fn mirrored(&self) -> bool {
+            self.inner.mirrored
+        }
+
+        /// Logical bounds of the full camera picture inside the `CameraView`.
+        #[getter]
+        pub fn content_rect(&self) -> ViewRect {
+            self.inner.content_rect
+        }
+
+        /// Returns the upright pixel dimensions of the frame after `rotation`.
+        pub fn upright_frame_size(&self) -> Resolution {
+            let (width, height) = self.inner.upright_frame_size();
+            Resolution::new(width, height)
+        }
+
+        /// Reports whether `point` lies within both the `CameraView` bounds and the displayed camera picture (`contentRect`).
+        pub fn contains_view_point(&self, point: ViewPoint) -> bool {
+            self.inner.contains_view_point(point)
+        }
+
+        /// Projects a `CameraView` logical `point` into raw sensor normalized coordinates (`0..1`).
+        pub fn view_to_normalized(&self, point: ViewPoint) -> Option<NormalizedPoint> {
+            self.inner.view_to_normalized(point)
+        }
+
+        /// Projects a `CameraView` logical `point` into normalized sensor coordinates clamped to `[0.0, 1.0]`.
+        pub fn view_to_normalized_clamped(&self, point: ViewPoint) -> Option<NormalizedPoint> {
+            self.inner.view_to_normalized_clamped(point)
+        }
+
+        /// Projects a normalized sensor coordinate back into `CameraView` logical points.
+        pub fn normalized_to_view(&self, point: NormalizedPoint) -> Option<ViewPoint> {
+            self.inner.normalized_to_view(point)
+        }
+
+        /// Converts a normalized sensor coordinate into raw Frame pixel coordinates.
+        pub fn normalized_to_frame(&self, point: NormalizedPoint) -> Option<FramePoint> {
+            self.inner.normalized_to_frame(point)
+        }
+
+        /// Converts raw Frame pixel coordinates into normalized sensor coordinates (`0..1`).
+        pub fn frame_to_normalized(&self, point: FramePoint) -> Option<NormalizedPoint> {
+            self.inner.frame_to_normalized(point)
+        }
+
+        /// Projects a `CameraView` logical `point` directly into raw Frame pixel coordinates.
+        pub fn view_to_frame(&self, point: ViewPoint) -> Option<FramePoint> {
+            self.inner.view_to_frame(point)
+        }
+
+        /// Projects a raw Frame pixel coordinate directly into `CameraView` logical points.
+        pub fn frame_to_view(&self, point: FramePoint) -> Option<ViewPoint> {
+            self.inner.frame_to_view(point)
+        }
+
+        /// Projects a raw `FrameRect` into its axis-aligned bounding `ViewRect` in `CameraView` logical points.
+        pub fn frame_rect_to_view(&self, rect: FrameRect) -> Option<ViewRect> {
+            self.inner.frame_rect_to_view(rect)
+        }
+
+        /// Projects a `ViewRect` in `CameraView` logical points into a clamped raw `FrameRect`.
+        pub fn view_rect_to_frame(&self, rect: ViewRect) -> Option<FrameRect> {
+            self.inner.view_rect_to_frame(rect)
+        }
+    }
+}
+
+impl JsValue for ViewfinderGeometry {
+    fn ts_type(types: &mut TsTypes) -> String {
+        types.class(<js::ViewfinderGeometry as Class>::DEF)
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        let instance = <Instance<js::ViewfinderGeometry> as Arg>::from_js(value)?;
+        if instance.is_disposed() {
+            return Err(PropError("ViewfinderGeometry is disposed".to_owned()));
+        }
+        Ok(instance.with(|geometry| geometry.inner))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        Ret::into_js(Instance::new(js::ViewfinderGeometry::new(*self)), host)
     }
 }

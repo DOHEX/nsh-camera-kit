@@ -1,7 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use nsh_core::prelude::PropEnum;
+use nsh_core::prelude::{JsObject, PropEnum};
 
 use crate::error::{CameraError, CameraErrorKind};
 
@@ -140,7 +140,7 @@ impl PixelFormat<'_> {
 }
 
 /// A rectangle in [`Frame`] pixel coordinates as stored, before [`Frame::rotation`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, JsObject)]
 #[non_exhaustive]
 pub struct FrameRect {
     /// Left edge in pixels.

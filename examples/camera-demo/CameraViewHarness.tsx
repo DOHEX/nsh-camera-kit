@@ -25,6 +25,27 @@ function formatGeometry(geometry: ViewfinderGeometry | null): string {
   ].join("|");
 }
 
+function formatProjection(geometry: ViewfinderGeometry | null): string {
+  if (geometry === null) {
+    return "none";
+  }
+  const upright = geometry.uprightFrameSize();
+  const center = { x: geometry.viewWidth / 2, y: geometry.viewHeight / 2 };
+  const norm = geometry.viewToNormalized(center);
+  const framePt = geometry.viewToFrame(center);
+  const roundTrip = framePt ? geometry.frameToView(framePt) : null;
+  const crop = geometry.viewRectToFrame({ x: 0, y: 0, width: geometry.viewWidth, height: geometry.viewHeight });
+  const containsCenter = geometry.containsViewPoint(center);
+  const containsOutside = geometry.containsViewPoint({ x: -10, y: -10 });
+  return [
+    `${upright.width}x${upright.height}`,
+    norm ? `${norm.x.toFixed(2)},${norm.y.toFixed(2)}` : "null",
+    roundTrip ? `${roundTrip.x.toFixed(1)},${roundTrip.y.toFixed(1)}` : "null",
+    crop ? `${crop.x},${crop.y},${crop.width}x${crop.height}` : "null",
+    `${containsCenter}/${containsOutside}`,
+  ].join("|");
+}
+
 function CameraViewHarness() {
   const session = new CameraSession({
     deviceId: "fake-back",
@@ -71,6 +92,9 @@ function CameraViewHarness() {
       </Text>
       <Text testID="defaults-geometry" class="text-xs text-foreground">
         {`defaults:${formatGeometry(defaultsGeo())}`}
+      </Text>
+      <Text testID="projection" class="text-xs text-foreground">
+        {`proj:${formatProjection(mainGeo())}`}
       </Text>
 
       <If when={showMain()}>

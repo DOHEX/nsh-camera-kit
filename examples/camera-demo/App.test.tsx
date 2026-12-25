@@ -2,198 +2,219 @@ import { expect, open, test } from "nsh/test";
 
 const FAKE = "nsh-camera-kit/camera";
 
-test("Camera exposes availability, full CameraDevice capabilities/formats, and stable error codes", async () => {
-  const app = await open("./App.tsx");
-  await app.waitFor("text:camera:available");
-  await app.waitFor("text:auth:notDetermined;requested:none");
-  await app.waitFor("text:hotplug:0;subscribed:true;ids:fake-back,fake-front");
-  expect(
-    app.shows(
-      "text:EACCES,EBUSY,EIO,ENOENT,ERR_FEATURE_UNAVAILABLE_ON_PLATFORM,ERR_PERMISSION_UNDECLARED,ERR_UNSUPPORTED",
-    ),
-  ).toBe(true);
+interface ActiveCaptureSnapshot {
+  deviceId: string;
+  format: { width: number; height: number; minFps: number; maxFps: number };
+  fps: number;
+  paused: boolean;
+  zoom: number;
+  torch: string;
+  torchLevel: number;
+  exposureBias: number;
+  focusMode: string;
+  exposureMode: string;
+  focusPoint: { x: number; y: number } | null;
+  exposurePoint: { x: number; y: number } | null;
+  stabilization: string;
+}
 
-  await app.fake(FAKE, "setDevices", [
-    [
-      {
-        id: "ios-tri",
-        label: "Back Triple Camera",
-        facing: "back",
-        lens: "multiCam",
-        isDefault: true,
-        hasTorch: true,
-        supportsTorchLevel: true,
-        minZoom: 0.5,
-        maxZoom: 15,
-        opticalZoomSwitchFactors: [1, 3],
-        supportsFocusPoint: true,
-        supportsExposurePoint: true,
-        exposureBiasRange: { min: -8, max: 8 },
-        supportsStabilization: true,
-        formats: [
-          { width: 1920, height: 1080, minFps: 1, maxFps: 60 },
-          { width: 3840, height: 2160, minFps: 1, maxFps: 30 },
-        ],
-      },
-      {
-        id: "usb-desk",
-        label: "USB Webcam",
-        facing: "external",
-        lens: "external",
-        isDefault: false,
-        hasTorch: false,
-        supportsTorchLevel: false,
-        minZoom: 1,
-        maxZoom: 1,
-        opticalZoomSwitchFactors: [],
-        supportsFocusPoint: false,
-        supportsExposurePoint: false,
-        exposureBiasRange: null,
-        supportsStabilization: false,
-        formats: [{ width: 1280, height: 720, minFps: 15, maxFps: 30 }],
-      },
-      {
-        id: "uw",
-        label: "Ultra Wide",
-        facing: "back",
-        lens: "ultraWide",
-        isDefault: false,
-        hasTorch: false,
-        supportsTorchLevel: false,
-        minZoom: 0.5,
-        maxZoom: 2,
-        opticalZoomSwitchFactors: [],
-        supportsFocusPoint: true,
-        supportsExposurePoint: true,
-        exposureBiasRange: null,
-        supportsStabilization: false,
-        formats: [{ width: 1920, height: 1080, minFps: 15, maxFps: 30 }],
-      },
-      {
-        id: "tele",
-        label: "Telephoto",
-        facing: "front",
-        lens: "telephoto",
-        isDefault: false,
-        hasTorch: false,
-        supportsTorchLevel: false,
-        minZoom: 3,
-        maxZoom: 15,
-        opticalZoomSwitchFactors: [],
-        supportsFocusPoint: true,
-        supportsExposurePoint: true,
-        exposureBiasRange: null,
-        supportsStabilization: true,
-        formats: [{ width: 1920, height: 1080, minFps: 15, maxFps: 30 }],
-      },
-      {
-        id: "mystery",
-        label: "Unknown Camera",
-        facing: "unknown",
-        lens: "unknown",
-        isDefault: false,
-        hasTorch: false,
-        supportsTorchLevel: false,
-        minZoom: 1,
-        maxZoom: 1,
-        opticalZoomSwitchFactors: [],
-        supportsFocusPoint: false,
-        supportsExposurePoint: false,
-        exposureBiasRange: null,
-        supportsStabilization: false,
-        formats: [],
-      },
-    ],
+interface AttachedPreviewSnapshot {
+  viewId: number;
+  deviceId: string;
+  fit: string;
+  mirrored: boolean;
+  active: boolean;
+}
+
+test("explicit authorization UX never auto-prompts and transitions from denied to live capture", async () => {
+  const app = await open("./App.tsx", { platform: "ios" });
+  await app.waitFor("text:Camera Access Needed");
+  expect(await app.fake(FAKE, "authorizationRequestCount")).toBe(0);
+  expect(await app.fake(FAKE, "captureStartCount")).toBe(0);
+
+  await app.fake(FAKE, "setRequestAuthorizationOutcome", ["denied"]);
+  await app.press("Allow Camera");
+  await app.waitFor("text:Camera Access Denied");
+  expect(await app.fake(FAKE, "authorizationRequestCount")).toBe(1);
+  expect(await app.fake(FAKE, "captureStartCount")).toBe(0);
+
+  await app.fake(FAKE, "setAuthorization", ["granted"]);
+  await app.press("Check Again");
+  await app.waitFor("id:live-camera-workspace");
+  await app.waitFor("text:Fake Back Camera");
+  expect(await app.fake(FAKE, "captureStartCount")).toBe(1);
+});
+
+test("authorization UX surfaces restricted state", async () => {
+  const app = await open("./App.tsx", { platform: "ios" });
+  await app.waitFor("text:Camera Access Needed");
+  await app.fake(FAKE, "setRequestAuthorizationOutcome", ["restricted"]);
+  await app.press("Allow Camera");
+  await app.waitFor("text:Camera Access Restricted");
+});
+
+test("authorization UX surfaces undeclared state", async () => {
+  const app = await open("./App.tsx", { platform: "macos" });
+  await app.waitFor("text:Camera Access Needed");
+  await app.fake(FAKE, "setRequestAuthorizationOutcome", ["undeclared"]);
+  await app.press("Allow Camera");
+  await app.waitFor("text:Camera Permission Undeclared");
+});
+
+test("authorization UX surfaces unavailable state on unsupported web platform", async () => {
+  const app = await open("./App.tsx", { platform: "web" });
+  await app.waitFor("text:No Camera Available");
+  expect(await app.fake(FAKE, "authorizationRequestCount")).toBe(0);
+});
+
+test("desktop workspace supports device select, hotplug, format picker, runtime controls, tap-to-focus reticle, and preview options", async () => {
+  const app = await open("./App.tsx", { platform: "macos", width: 1120, height: 720 });
+  await app.waitFor("text:Camera Access Needed");
+  await app.press("Allow Camera");
+  await app.waitFor("id:desktop-inspector");
+  await app.waitFor("text:Fake Back Camera");
+  await app.waitFor("id:session-state-pill");
+
+  const initialCaptures = (await app.fake(FAKE, "activeCaptures")) as ActiveCaptureSnapshot[];
+  expect(initialCaptures).toHaveLength(1);
+  expect(initialCaptures[0].deviceId).toBe("fake-back");
+
+  await app.press("label:Format");
+  await app.press("1280×720 · 15–60 fps");
+  await app.waitUntil(() => app.texts("id:geometry-summary").some((t) => t.includes("1280×720")));
+  let captures = (await app.fake(FAKE, "activeCaptures")) as ActiveCaptureSnapshot[];
+  expect(captures[0].format).toEqual({ width: 1280, height: 720, minFps: 15, maxFps: 60 });
+  expect(captures[0].fps).toBe(60);
+
+  await app.press("id:zoom-stops-overlay >> label:Zoom 2×");
+  await app.waitFor("text:2× · 0.0 EV");
+  captures = (await app.fake(FAKE, "activeCaptures")) as ActiveCaptureSnapshot[];
+  expect(captures[0].zoom).toBe(2);
+
+  await app.drag("label:Zoom", { x: 80 });
+  await app.waitUntil(() => !app.texts("id:telemetry-pill").includes("2× · 0.0 EV"));
+  captures = (await app.fake(FAKE, "activeCaptures")) as ActiveCaptureSnapshot[];
+  expect(captures[0].zoom).toBeGreaterThan(2);
+
+  await app.press("id:zoom-stops-overlay >> label:Zoom 2×");
+  await app.waitFor("text:2× · 0.0 EV");
+
+  await app.press("id:torch-toggle-btn");
+  await app.waitFor("text:Torch On");
+  captures = (await app.fake(FAKE, "activeCaptures")) as ActiveCaptureSnapshot[];
+  expect(captures[0].torch).toBe("on");
+  expect(captures[0].torchLevel).toBe(1);
+
+  await app.drag("label:Torch Level", { x: -80 });
+  await app.waitUntil(() => !app.texts("id:desktop-inspector").includes("100%"));
+  captures = (await app.fake(FAKE, "activeCaptures")) as ActiveCaptureSnapshot[];
+  expect(captures[0].torchLevel).toBeLessThan(1);
+
+  await app.drag("label:Exposure Bias", { x: 80 });
+  await app.waitUntil(() => !app.texts("id:telemetry-pill").includes("2× · 0.0 EV"));
+  captures = (await app.fake(FAKE, "activeCaptures")) as ActiveCaptureSnapshot[];
+  expect(captures[0].exposureBias).toBeGreaterThan(0);
+
+  await app.press("id:camera-view-tap-surface", { position: { x: 200, y: 180 } });
+  await app.waitFor("id:focus-reticle");
+  captures = (await app.fake(FAKE, "activeCaptures")) as ActiveCaptureSnapshot[];
+  expect(captures[0].focusPoint).not.toBeNull();
+  expect(captures[0].exposurePoint).not.toBeNull();
+
+  await app.press("id:focus-lock-btn");
+  await app.waitFor("text:AF Locked");
+  await app.press("id:exposure-lock-btn");
+  await app.waitFor("text:AE Locked");
+  captures = (await app.fake(FAKE, "activeCaptures")) as ActiveCaptureSnapshot[];
+  expect(captures[0].focusMode).toBe("locked");
+  expect(captures[0].exposureMode).toBe("locked");
+
+  await app.press("label:Stabilization cinematic");
+  captures = (await app.fake(FAKE, "activeCaptures")) as ActiveCaptureSnapshot[];
+  expect(captures[0].stabilization).toBe("cinematic");
+
+  await app.press("label:Fit contain");
+  await app.press("label:Mirror on");
+  await app.waitUntil(() => app.texts("id:geometry-summary").some((t) => t.includes("contain · mirrored")));
+  const previews = (await app.fake(FAKE, "attachedPreviews")) as AttachedPreviewSnapshot[];
+  expect(previews).toHaveLength(1);
+  expect(previews[0].fit).toBe("contain");
+  expect(previews[0].mirrored).toBe(true);
+
+  await app.press("id:pause-toggle-btn");
+  await app.waitFor("id:paused-banner");
+  captures = (await app.fake(FAKE, "activeCaptures")) as ActiveCaptureSnapshot[];
+  expect(captures[0].paused).toBe(true);
+
+  await app.press("id:resume-banner-btn");
+  await app.waitFor("id:paused-banner", { state: "gone" });
+  captures = (await app.fake(FAKE, "activeCaptures")) as ActiveCaptureSnapshot[];
+  expect(captures[0].paused).toBe(false);
+
+  await app.fake(FAKE, "plugDevice", [
+    {
+      id: "usb-webcam",
+      label: "USB Studio Cam",
+      facing: "external",
+      lens: "external",
+      isDefault: false,
+      hasTorch: false,
+      supportsTorchLevel: false,
+      minZoom: 1,
+      maxZoom: 3,
+      opticalZoomSwitchFactors: [],
+      supportsFocusPoint: false,
+      supportsExposurePoint: false,
+      exposureBiasRange: null,
+      supportsStabilization: false,
+      formats: [{ width: 1920, height: 1080, minFps: 30, maxFps: 30 }],
+    },
   ]);
 
-  await app.waitFor("text:hotplug:1;subscribed:true;ids:ios-tri,usb-desk,uw,tele,mystery");
-  await app.waitFor(
-    "text:details:ios-tri|Back Triple Camera|back|multiCam|default=true|torch=true/true|zoom=0.5..15[1+3]|focus=true|exp=true|ev=-8..8|stab=true|fmt=1920x1080@1-60;3840x2160@1-30 || usb-desk|USB Webcam|external|external|default=false|torch=false/false|zoom=1..1[]|focus=false|exp=false|ev=none|stab=false|fmt=1280x720@15-30 || uw|Ultra Wide|back|ultraWide|default=false|torch=false/false|zoom=0.5..2[]|focus=true|exp=true|ev=none|stab=false|fmt=1920x1080@15-30 || tele|Telephoto|front|telephoto|default=false|torch=false/false|zoom=3..15[]|focus=true|exp=true|ev=none|stab=true|fmt=1920x1080@15-30 || mystery|Unknown Camera|unknown|unknown|default=false|torch=false/false|zoom=1..1[]|focus=false|exp=false|ev=none|stab=false|fmt=",
-  );
+  await app.press("label:Camera");
+  await app.press("USB Studio Cam (external · external)");
+  await app.waitFor("text:USB Studio Cam");
+  captures = (await app.fake(FAKE, "activeCaptures")) as ActiveCaptureSnapshot[];
+  expect(captures[0].deviceId).toBe("usb-webcam");
 
-  await app.fake(FAKE, "setAvailable", [false]);
-  await app.press("id:refresh-btn");
-  await app.waitFor("text:camera:unavailable");
+  await app.fake(FAKE, "unplugDevice", ["usb-webcam"]);
+  await app.waitFor("id:error-banner");
+  await app.waitFor("text:Camera disconnected (ENOENT)");
 });
 
-test("Camera.onDevicesChange notifies on hotplug plug/unplug and stops after unsubscribe", async () => {
-  const app = await open("./App.tsx", { platform: "macos" });
-  await app.waitFor("text:hotplug:0;subscribed:true;ids:fake-back,fake-front");
+test("mobile layout opens controls sheet, switches camera, and recovers from interruption and busy errors", async () => {
+  const app = await open("./App.tsx", { platform: "ios", width: 390, height: 844 });
+  await app.waitFor("text:Camera Access Needed");
+  await app.press("Allow Camera");
+  await app.waitFor("id:open-controls-btn");
+  expect(app.shows("id:desktop-inspector")).toBe(false);
 
-  const webcam = {
-    id: "usb-1",
-    label: "Studio Webcam",
-    facing: "external",
-    lens: "external",
-    isDefault: false,
-    hasTorch: false,
-    supportsTorchLevel: false,
-    minZoom: 1,
-    maxZoom: 2,
-    opticalZoomSwitchFactors: [],
-    supportsFocusPoint: false,
-    supportsExposurePoint: false,
-    exposureBiasRange: null,
-    supportsStabilization: false,
-    formats: [{ width: 1920, height: 1080, minFps: 15, maxFps: 30 }],
-  };
+  await app.press("id:open-controls-btn");
+  await app.waitFor("text:Camera Controls");
+  await app.press("label:Fit contain");
+  await app.waitUntil(() => app.texts("id:geometry-summary").some((t) => t.includes("contain")));
+  await app.back();
+  await app.waitFor("text:Camera Controls", { state: "gone" });
 
-  await app.fake(FAKE, "plugDevice", [webcam]);
-  await app.waitFor("text:hotplug:1;subscribed:true;ids:fake-back,fake-front,usb-1");
+  await app.press("id:switch-camera-btn");
+  await app.waitFor("text:Fake Front Camera");
+  const captures = (await app.fake(FAKE, "activeCaptures")) as ActiveCaptureSnapshot[];
+  expect(captures[0].deviceId).toBe("fake-front");
 
-  const removed = await app.fake(FAKE, "unplugDevice", ["usb-1"]);
-  expect(removed).toBe(true);
-  await app.waitFor("text:hotplug:2;subscribed:true;ids:fake-back,fake-front");
+  await app.press("id:camera-view-tap-surface", { position: { x: 195, y: 360 } });
+  await app.waitFor("text:Control unsupported (ERR_UNSUPPORTED)");
+  await app.press("id:error-action-btn");
+  await app.waitFor("id:error-banner", { state: "gone" });
 
-  const missing = await app.fake(FAKE, "unplugDevice", ["does-not-exist"]);
-  expect(missing).toBe(false);
-  expect(app.shows("text:hotplug:2;subscribed:true;ids:fake-back,fake-front")).toBe(true);
+  await app.setLifecycle("background");
+  await app.waitFor("id:interrupted-banner");
+  await app.waitFor("text:Session Interrupted");
+  await app.setLifecycle("active");
+  await app.waitFor("id:interrupted-banner", { state: "gone" });
 
-  await app.press("id:unsubscribe-btn");
-  await app.waitFor("text:hotplug:2;subscribed:false;ids:fake-back,fake-front");
-
-  await app.fake(FAKE, "plugDevice", [webcam]);
-  expect(app.shows("text:hotplug:2;subscribed:false;ids:fake-back,fake-front")).toBe(true);
-
-  await app.press("id:refresh-btn");
-  await app.waitFor("text:hotplug:2;subscribed:false;ids:fake-back,fake-front,usb-1");
-});
-
-test("Camera.authorization is side-effect free and requestAuthorization handles all states", async () => {
-  const app = await open("./App.tsx");
-  await app.waitFor("text:auth:notDetermined;requested:none");
-  expect(await app.fake(FAKE, "authorizationRequestCount")).toBe(0);
-
-  await app.press("id:refresh-btn");
-  await app.waitFor("text:auth:notDetermined;requested:none");
-  expect(await app.fake(FAKE, "authorizationRequestCount")).toBe(0);
-
-  await app.press("id:request-auth-btn");
-  await app.waitFor("text:auth:granted;requested:granted");
-  expect(await app.fake(FAKE, "authorizationRequestCount")).toBe(1);
-
-  for (const outcome of ["denied", "restricted", "undeclared", "unavailable", "granted"]) {
-    await app.fake(FAKE, "setAuthorization", ["notDetermined"]);
-    await app.fake(FAKE, "setRequestAuthorizationOutcome", [outcome]);
-    await app.press("id:request-auth-btn");
-    await app.waitFor(`text:auth:${outcome};requested:${outcome}`);
-  }
-
-  await app.fake(FAKE, "setRequestAuthorizationOutcome", ["granted"]);
-  for (const terminal of ["denied", "restricted", "undeclared", "unavailable", "granted"]) {
-    await app.fake(FAKE, "setAuthorization", [terminal]);
-    await app.press("id:request-auth-btn");
-    await app.waitFor(`text:auth:${terminal};requested:${terminal}`);
-  }
-});
-
-test("Camera reports unavailable on web even when fake camera is registered", async () => {
-  const app = await open("./App.tsx", { platform: "web" });
-  await app.waitFor("text:camera:unavailable");
-  await app.waitFor("text:auth:unavailable;requested:none");
-  await app.waitFor("text:hotplug:0;subscribed:true;ids:");
-
-  await app.press("id:request-auth-btn");
-  await app.waitFor("text:auth:unavailable;requested:unavailable");
-  expect(await app.fake(FAKE, "authorizationRequestCount")).toBe(0);
+  await app.fake(FAKE, "injectSessionError", [
+    "fake-front",
+    { kind: "busy", message: "camera taken by another app" },
+  ]);
+  await app.waitFor("text:Camera in use (EBUSY)");
 });
