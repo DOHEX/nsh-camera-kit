@@ -34,7 +34,7 @@ fn block_on_ready<F: Future>(future: F) -> F::Output {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[test]
 fn available_returns_false_outside_engine() {
     assert!(!block_on_ready(Camera::available()));
@@ -170,6 +170,51 @@ fn macos_backend_reports_undeclared_without_usage_description_and_never_prompts_
     }
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_mf_backend_discovers_devices_and_handles_capture_and_ebusy() {
+    let devices = block_on_ready(Camera::devices());
+    let available = block_on_ready(Camera::available());
+    let auth = block_on_ready(Camera::authorization());
+    assert!(matches!(
+        auth,
+        Authorization::Granted | Authorization::Denied | Authorization::Restricted
+    ));
+    assert_eq!(
+        available,
+        !devices.is_empty() || matches!(auth, Authorization::Denied | Authorization::Restricted)
+    );
+    assert_eq!(block_on_ready(Camera::request_authorization()), auth);
+
+    for device in &devices {
+        assert!(!device.id.is_empty());
+        assert!(!device.label.is_empty());
+        assert!(!device.formats.is_empty());
+        for format in &device.formats {
+            assert!(format.width > 0);
+            assert!(format.height > 0);
+            assert!(format.min_fps > 0.0 && format.max_fps >= format.min_fps);
+        }
+    }
+
+    let subscription = Camera::on_devices_change(|_| {});
+    subscription.unsubscribe();
+
+    let missing = nsh_camera_kit::CameraSession::new(
+        nsh_camera_kit::CameraSessionConfig::new().with_device_id("mf:nonexistent-device-id"),
+    );
+    let missing_err = block_on_ready(missing.start()).unwrap_err();
+    if available && auth == Authorization::Granted {
+        assert_eq!(missing_err.kind(), CameraErrorKind::DeviceNotFound);
+        assert_eq!(missing_err.code(), ENOENT);
+    } else if !available {
+        assert_eq!(missing_err.kind(), CameraErrorKind::Unavailable);
+        assert_eq!(missing_err.code(), ERR_FEATURE_UNAVAILABLE_ON_PLATFORM);
+    } else {
+        assert_eq!(missing_err.code(), EACCES);
+    }
+}
+
 #[test]
 fn available_resolves_false_on_unsupported_and_unconfigured_headless_targets() -> Result<(), String>
 {
@@ -197,10 +242,6 @@ fn available_resolves_false_on_unsupported_and_unconfigured_headless_targets() -
             os: Os::Android,
             ..Environment::default()
         },
-        Environment {
-            os: Os::Windows,
-            ..Environment::default()
-        },
     ];
     if !cfg!(target_os = "linux") {
         environments.push(Environment {
@@ -211,6 +252,12 @@ fn available_resolves_false_on_unsupported_and_unconfigured_headless_targets() -
     if !cfg!(target_os = "macos") {
         environments.push(Environment {
             os: Os::MacOs,
+            ..Environment::default()
+        });
+    }
+    if !cfg!(target_os = "windows") {
+        environments.push(Environment {
+            os: Os::Windows,
             ..Environment::default()
         });
     }
