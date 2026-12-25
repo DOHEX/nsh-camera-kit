@@ -67,9 +67,7 @@ fn run_with_fake_camera() -> Result<(), CameraError> {
     }
 
     let session = CameraSession::new(CameraSessionConfig::new().with_facing(CameraFacing::Back));
-    let event_sub = session.on_event_sync(|event| {
-        println!("session event: {event:?}");
-    });
+    let session_events = session.events();
 
     let roi_slot = Arc::new(Mutex::new(RoiWorkerSlot::new(160, 120)));
     let dropped_frames = Arc::new(AtomicUsize::new(0));
@@ -140,8 +138,12 @@ fn run_with_fake_camera() -> Result<(), CameraError> {
     }
     assert_eq!(dropped_frames.load(Ordering::Relaxed), 0);
 
+    while let Some(event) = session_events.try_recv() {
+        println!("session event: {event:?}");
+    }
+
     frame_sub.unsubscribe();
-    event_sub.unsubscribe();
+    session_events.unsubscribe();
     block_on_ready(session.close());
     Ok(())
 }

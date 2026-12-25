@@ -5,6 +5,7 @@ mod lease;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -20,11 +21,8 @@ use crate::backend::{
     CaptureStartRequest, FrameSink, PreferredPixelFormat, PreviewAttachment, PreviewViewId,
     SessionEventObserver, active_backend, is_surface_supported,
 };
-use crate::camera::{CameraSubscription, EventSubscription};
-use crate::channel::{
-    EventChannel, LocalDirectEntry, LocalEventQueue, OneShot, StopFlag, SyncDelivery,
-    drain_local_queue,
-};
+use crate::camera::{CameraSubscription, EventReceiver};
+use crate::channel::{EventChannel, OneShot, StopFlag};
 use crate::error::{CameraError, CameraErrorKind};
 use crate::format::{CameraSessionConfig, ResolvedCaptureConfig, select_camera_format};
 use crate::frame::{Frame, Rotation};
@@ -37,6 +35,7 @@ use crate::types::{
 
 pub(crate) type SessionObserver = Arc<dyn Fn(CameraSessionEvent) + Send + Sync>;
 pub(crate) type PreviewObserver = Arc<dyn Fn(PreviewSnapshot) + Send + Sync>;
+type DirectSessionListener = Rc<dyn Fn(CameraSessionEvent)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct PreviewSnapshot {
@@ -59,7 +58,7 @@ impl PreviewNotification {
 }
 
 thread_local! {
-    static DIRECT_SESSION_LISTENERS: RefCell<HashMap<u64, LocalDirectEntry<CameraSessionEvent>>> =
+    static DIRECT_SESSION_LISTENERS: RefCell<HashMap<u64, DirectSessionListener>> =
         RefCell::new(HashMap::new());
 }
 
@@ -1774,12 +1773,10 @@ impl CameraSession {
     /// Subscribes a thread-local `listener` to all [`CameraSessionEvent`] notifications on this
     /// session.
     ///
-    /// Inside an NSH engine, notifications are delivered automatically on the engine thread so
-    /// listeners can safely update NSH signals. Outside an NSH engine, events emitted on the
-    /// subscribing thread run immediately while events emitted on other threads are buffered in
-    /// FIFO order until [`CameraSubscription::drain`] is called on the subscribing thread. For
-    /// immediate push delivery on backend threads without driving delivery manually, use
-    /// [`CameraSession::on_event_sync`].
+    /// Inside an NSH engine, notifications are marshaled automatically to the engine thread so
+    /// listeners can safely update `!Send` NSH signals. Outside an NSH engine, only events emitted
+    /// on the subscribing thread invoke `listener`; use [`CameraSession::events`] to receive
+    /// cross-thread backend notifications.
     ///
     /// Dropping the returned [`CameraSubscription`] or calling [`CameraSubscription::unsubscribe`]
     /// stops delivery immediately.
@@ -1837,39 +1834,33 @@ impl CameraSession {
 
         let listener_id = NEXT_DIRECT_SESSION_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
         let owner_thread = std::thread::current().id();
-        let queue = Arc::new(LocalEventQueue::new());
         DIRECT_SESSION_LISTENERS.with(|listeners| {
             listeners
                 .borrow_mut()
-                .insert(listener_id, LocalDirectEntry::new(listener));
+                .insert(listener_id, Rc::new(listener));
         });
-        let observer_queue = queue.clone();
         let unregister = self.register_observer(Arc::new(move |event| {
-            if !predicate(&event) {
+            if !predicate(&event) || std::thread::current().id() != owner_thread {
                 return;
             }
-            observer_queue.push(event);
-            if std::thread::current().id() == owner_thread {
-                let _ = drain_local_queue(&DIRECT_SESSION_LISTENERS, listener_id, &observer_queue);
+            let callback = DIRECT_SESSION_LISTENERS
+                .with(|listeners| listeners.borrow().get(&listener_id).cloned());
+            if let Some(callback) = callback {
+                callback(event);
             }
         }));
-        let drain_queue = queue.clone();
-        CameraSubscription::with_drain(
-            move || {
-                queue.cancel();
-                unregister();
-                DIRECT_SESSION_LISTENERS.with(|listeners| {
-                    listeners.borrow_mut().remove(&listener_id);
-                });
-            },
-            move || drain_local_queue(&DIRECT_SESSION_LISTENERS, listener_id, &drain_queue),
-        )
+        CameraSubscription::new(move || {
+            unregister();
+            DIRECT_SESSION_LISTENERS.with(|listeners| {
+                listeners.borrow_mut().remove(&listener_id);
+            });
+        })
     }
 
     /// Subscribes a thread-local `listener` to [`CameraStateEvent`] lifecycle transitions.
     ///
-    /// Delivery semantics match [`CameraSession::on_event`]. For cross-thread push delivery
-    /// outside an NSH engine, use [`CameraSession::on_state_sync`].
+    /// Delivery semantics match [`CameraSession::on_event`]. For cross-thread events outside an
+    /// NSH engine, use [`CameraSession::events`].
     pub fn on_state(&self, listener: impl Fn(CameraStateEvent) + 'static) -> CameraSubscription {
         self.on_event_filtered(
             |event| matches!(event, CameraSessionEvent::State(_)),
@@ -1883,8 +1874,8 @@ impl CameraSession {
 
     /// Subscribes a thread-local `listener` to [`CameraErrorEvent`] notifications.
     ///
-    /// Delivery semantics match [`CameraSession::on_event`]. For cross-thread push delivery
-    /// outside an NSH engine, use [`CameraSession::on_error_sync`].
+    /// Delivery semantics match [`CameraSession::on_event`]. For cross-thread events outside an
+    /// NSH engine, use [`CameraSession::events`].
     pub fn on_error(&self, listener: impl Fn(CameraErrorEvent) + 'static) -> CameraSubscription {
         self.on_event_filtered(
             |event| matches!(event, CameraSessionEvent::Error(_)),
@@ -1898,8 +1889,8 @@ impl CameraSession {
 
     /// Subscribes a thread-local `listener` to [`CameraInterruptedEvent`] notifications.
     ///
-    /// Delivery semantics match [`CameraSession::on_event`]. For cross-thread push delivery
-    /// outside an NSH engine, use [`CameraSession::on_interrupted_sync`].
+    /// Delivery semantics match [`CameraSession::on_event`]. For cross-thread events outside an
+    /// NSH engine, use [`CameraSession::events`].
     pub fn on_interrupted(
         &self,
         listener: impl Fn(CameraInterruptedEvent) + 'static,
@@ -1916,8 +1907,8 @@ impl CameraSession {
 
     /// Subscribes a thread-local `listener` to [`CameraControlsEvent`] notifications.
     ///
-    /// Delivery semantics match [`CameraSession::on_event`]. For cross-thread push delivery
-    /// outside an NSH engine, use [`CameraSession::on_controls_sync`].
+    /// Delivery semantics match [`CameraSession::on_event`]. For cross-thread events outside an
+    /// NSH engine, use [`CameraSession::events`].
     pub fn on_controls(
         &self,
         listener: impl Fn(CameraControlsEvent) + 'static,
@@ -1932,88 +1923,29 @@ impl CameraSession {
         )
     }
 
-    /// Subscribes a thread-safe `listener` to all [`CameraSessionEvent`] notifications on this
-    /// session.
+    /// Opens a thread-safe [`EventReceiver`] stream of all [`CameraSessionEvent`] notifications on
+    /// this session.
     ///
-    /// `listener` runs directly on whichever caller or backend thread emits each event, serialized
-    /// per subscription in FIFO order so standalone Rust callers outside an NSH engine observe
-    /// state changes, interruptions, recoveries, controls, and errors immediately without polling.
+    /// Works both inside and outside an NSH engine, delivering state transitions, interruptions
+    /// and recoveries, control updates, and backend errors emitted from any thread in FIFO order
+    /// via [`EventReceiver::next`], [`EventReceiver::recv`], [`EventReceiver::recv_timeout`], or
+    /// [`EventReceiver::try_recv`].
     ///
-    /// Dropping the returned [`EventSubscription`] or calling [`EventSubscription::unsubscribe`]
-    /// from any thread stops subsequent notifications immediately.
-    pub fn on_event_sync(
-        &self,
-        listener: impl Fn(CameraSessionEvent) + Send + Sync + 'static,
-    ) -> EventSubscription {
-        let delivery = Arc::new(SyncDelivery::new(listener));
-        let observer_delivery = delivery.clone();
+    /// Dropping the returned [`EventReceiver`] or calling [`EventReceiver::unsubscribe`] /
+    /// [`EventReceiver::close`] stops subsequent notifications immediately.
+    pub fn events(&self) -> EventReceiver<CameraSessionEvent> {
+        let channel = Arc::new(EventChannel::new());
+        let observer_channel = channel.clone();
         let unregister = Mutex::new(Some(self.register_observer(Arc::new(move |event| {
-            observer_delivery.emit(event);
+            observer_channel.push(event);
         }))));
-        EventSubscription::new(move || {
+        EventReceiver::new(channel, move || {
             if let Some(cancel) = unregister
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take()
             {
                 cancel();
-            }
-            delivery.cancel();
-        })
-    }
-
-    /// Subscribes a thread-safe `listener` to [`CameraStateEvent`] lifecycle transitions.
-    ///
-    /// Delivery and unsubscription semantics match [`CameraSession::on_event_sync`].
-    pub fn on_state_sync(
-        &self,
-        listener: impl Fn(CameraStateEvent) + Send + Sync + 'static,
-    ) -> EventSubscription {
-        self.on_event_sync(move |event| {
-            if let CameraSessionEvent::State(state_event) = event {
-                listener(state_event);
-            }
-        })
-    }
-
-    /// Subscribes a thread-safe `listener` to [`CameraErrorEvent`] notifications.
-    ///
-    /// Delivery and unsubscription semantics match [`CameraSession::on_event_sync`].
-    pub fn on_error_sync(
-        &self,
-        listener: impl Fn(CameraErrorEvent) + Send + Sync + 'static,
-    ) -> EventSubscription {
-        self.on_event_sync(move |event| {
-            if let CameraSessionEvent::Error(error_event) = event {
-                listener(error_event);
-            }
-        })
-    }
-
-    /// Subscribes a thread-safe `listener` to [`CameraInterruptedEvent`] notifications.
-    ///
-    /// Delivery and unsubscription semantics match [`CameraSession::on_event_sync`].
-    pub fn on_interrupted_sync(
-        &self,
-        listener: impl Fn(CameraInterruptedEvent) + Send + Sync + 'static,
-    ) -> EventSubscription {
-        self.on_event_sync(move |event| {
-            if let CameraSessionEvent::Interrupted(interrupted_event) = event {
-                listener(interrupted_event);
-            }
-        })
-    }
-
-    /// Subscribes a thread-safe `listener` to [`CameraControlsEvent`] notifications.
-    ///
-    /// Delivery and unsubscription semantics match [`CameraSession::on_event_sync`].
-    pub fn on_controls_sync(
-        &self,
-        listener: impl Fn(CameraControlsEvent) + Send + Sync + 'static,
-    ) -> EventSubscription {
-        self.on_event_sync(move |event| {
-            if let CameraSessionEvent::Controls(controls_event) = event {
-                listener(controls_event);
             }
         })
     }
