@@ -219,6 +219,67 @@ fn frame_rect_to_view_projects_rotated_and_mirrored_bounding_box() {
 }
 
 #[test]
+fn view_rect_to_frame_projects_clamps_and_rejects_empty_or_outside_rects() {
+    let contain = ViewfinderGeometry::new(
+        100.0,
+        200.0,
+        400,
+        200,
+        Rotation::Clockwise90,
+        CameraViewFit::Contain,
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(
+        contain.view_rect_to_frame(ViewRect::new(50.0, 0.0, 50.0, 100.0)),
+        Some(FrameRect::new(0, 0, 200, 100))
+    );
+
+    let mirrored = ViewfinderGeometry::new(
+        100.0,
+        200.0,
+        400,
+        200,
+        Rotation::Clockwise90,
+        CameraViewFit::Contain,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        mirrored.view_rect_to_frame(ViewRect::new(0.0, 0.0, 50.0, 100.0)),
+        Some(FrameRect::new(0, 0, 200, 100))
+    );
+
+    let letterboxed = ViewfinderGeometry::new(
+        400.0,
+        400.0,
+        1920,
+        1080,
+        Rotation::Upright,
+        CameraViewFit::Contain,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        letterboxed.view_rect_to_frame(ViewRect::new(0.0, 0.0, 400.0, 50.0)),
+        None
+    );
+    assert_eq!(
+        letterboxed.view_rect_to_frame(ViewRect::new(-100.0, 0.0, 600.0, 400.0)),
+        Some(FrameRect::new(0, 0, 1920, 1080))
+    );
+    assert_eq!(
+        letterboxed.view_rect_to_frame(ViewRect::new(10.0, 100.0, 0.0, 50.0)),
+        None
+    );
+    assert_eq!(
+        letterboxed.view_rect_to_frame(ViewRect::new(f64::NAN, 100.0, 50.0, 50.0)),
+        None
+    );
+}
+
+#[test]
 fn projection_rejects_non_finite_points() {
     let geo = ViewfinderGeometry::new(
         320.0,

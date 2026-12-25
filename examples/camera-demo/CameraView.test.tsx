@@ -19,6 +19,7 @@ test("CameraView attaches to CameraSession, updates ViewfinderGeometry, and keep
   await app.waitFor(
     "text:geo:400x300|1920x1080|upright|cover|false|-66.67,0.00,533.33,300.00;main:1;overlay:0",
   );
+  await app.waitFor("text:proj:1920x1080|0.50,0.50|200.0,150.0|240,0,1440x1080|true/false");
   expect(await app.fake(FAKE, "captureStartCount")).toBe(1);
   const initialPreviews = (await app.fake(FAKE, "attachedPreviews")) as Array<{
     viewId: number;
@@ -90,6 +91,7 @@ test("CameraView hands off cleanly across overlapping mounts without restarting 
   await app.waitFor(
     "text:geo:400x300|1920x1080|upright|cover|false|-66.67,0.00,533.33,300.00;main:1;overlay:0",
   );
+  await app.waitFor("text:proj:1920x1080|0.50,0.50|200.0,150.0|240,0,1440x1080|true/false");
   expect(await app.fake(FAKE, "captureStartCount")).toBe(1);
 
   await app.press("id:toggle-overlay-btn");

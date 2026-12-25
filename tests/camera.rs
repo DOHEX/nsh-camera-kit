@@ -360,7 +360,13 @@ fn tsx_declarations_match_registered_native_module_exports() {
         .collect();
     assert_eq!(
         export_names,
-        ["CameraView", "Camera", "CameraErrorCodes", "CameraSession"]
+        [
+            "CameraView",
+            "Camera",
+            "CameraErrorCodes",
+            "CameraSession",
+            "ViewfinderGeometry",
+        ]
     );
 
     let declared = declarations(&registry, &[]);
@@ -501,14 +507,28 @@ fn tsx_declarations_match_registered_native_module_exports() {
         "  width: number;",
         "  height: number;",
         "export interface ViewfinderGeometry {",
-        "  viewWidth: number;",
-        "  viewHeight: number;",
-        "  frameWidth: number;",
-        "  frameHeight: number;",
-        "  rotation: Rotation;",
-        "  fit: CameraViewFit;",
-        "  mirrored: boolean;",
-        "  contentRect: ViewRect;",
+        "  readonly viewWidth: number;",
+        "  readonly viewHeight: number;",
+        "  readonly frameWidth: number;",
+        "  readonly frameHeight: number;",
+        "  readonly rotation: Rotation;",
+        "  readonly fit: CameraViewFit;",
+        "  readonly mirrored: boolean;",
+        "  readonly contentRect: ViewRect;",
+        "  uprightFrameSize(): Resolution;",
+        "  containsViewPoint(point: ViewPoint): boolean;",
+        "  viewToNormalized(point: ViewPoint): NormalizedPoint | null;",
+        "  viewToNormalizedClamped(point: ViewPoint): NormalizedPoint | null;",
+        "  normalizedToView(point: NormalizedPoint): ViewPoint | null;",
+        "  normalizedToFrame(point: NormalizedPoint): FramePoint | null;",
+        "  frameToNormalized(point: FramePoint): NormalizedPoint | null;",
+        "  viewToFrame(point: ViewPoint): FramePoint | null;",
+        "  frameToView(point: FramePoint): ViewPoint | null;",
+        "  frameRectToView(rect: FrameRect): ViewRect | null;",
+        "  viewRectToFrame(rect: ViewRect): FrameRect | null;",
+        "export interface ViewPoint {",
+        "export interface FramePoint {",
+        "export interface FrameRect {",
     ] {
         assert!(
             declared.contains(wanted),
