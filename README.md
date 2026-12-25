@@ -37,14 +37,22 @@ controls, coordinate projection, and live frame lending to Rust consumers.
 - **`FakeCamera`**: dual-surface headless test double for both `nsh test` (`"nsh-camera-kit/camera"`)
   and Rust `cargo test` (`FakeCamera::push_frame`).
 
-## Examples & Verification
+## Documentation, Examples & Verification
 
-- `examples/camera-demo`: complete cross-platform Phase 1 demo app covering explicit
-  authorization UX, device selection and hotplug, format picking, zoom/torch/EV/AF-AE lock,
+- [`docs/guide.md`](docs/guide.md): minimal TSX and Rust quickstarts, platform support matrix,
+  `CameraSession` lifecycle overview, error recovery guide, and headless verification commands.
+- [`examples/camera-demo/Quickstart.tsx`](examples/camera-demo/Quickstart.tsx) and
+  [`examples/frame_consumer.rs`](examples/frame_consumer.rs): minimal validated TSX preview and
+  Rust Frame Consumer examples runnable without camera hardware.
+- [`examples/camera-demo`](examples/camera-demo): complete cross-platform Phase 1 demo app covering
+  explicit authorization UX, device selection and hotplug, format picking, zoom/torch/EV/AF-AE lock,
   tap-to-focus reticle via `ViewfinderGeometry`, `Paused` freeze, `fit`/`mirrored`, error and
   interruption recovery, and a full headless `nsh test` suite.
-- `docs/testing/device-verification-checklist.md`: physical-device verification checklist for
-  iOS, Android, macOS, and `nsh-scanner` dogfooding.
+- [`docs/performance/baselines.md`](docs/performance/baselines.md): reproducible 720p/1080p
+  synthetic frame-pipeline benchmark (`benches/frame_pipeline.rs`), opt-in physical-device
+  measurement procedure, and initial recorded baselines.
+- [`docs/testing/device-verification-checklist.md`](docs/testing/device-verification-checklist.md):
+  physical-device verification checklist for iOS, Android, macOS, and `nsh-scanner` dogfooding.
 
 ## License
 
