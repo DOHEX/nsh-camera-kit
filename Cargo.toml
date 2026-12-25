@@ -139,7 +139,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_Registry",
 ] }
-windows-core = "0.62"
+windows-core = "0.101"
 windows-numerics = "0.3"
 
 [dev-dependencies]
