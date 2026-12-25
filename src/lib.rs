@@ -25,7 +25,7 @@ mod view;
 use nsh_core::prelude::*;
 
 pub use crate::{
-    camera::{Camera, CameraSubscription},
+    camera::{Camera, CameraSubscription, EventSubscription},
     error::{
         CameraError, CameraErrorCodes, CameraErrorKind, EACCES, EBUSY, EINVAL, EIO, ENOENT,
         ERR_FEATURE_UNAVAILABLE_ON_PLATFORM, ERR_PERMISSION_UNDECLARED, ERR_UNSUPPORTED,

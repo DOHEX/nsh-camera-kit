@@ -220,6 +220,12 @@ function SessionHarness() {
           <Text>Switch Front</Text>
         </Button>
         <Button
+          testID="switch-back-btn"
+          onPress={() => runAction("switch-back", () => primary.switchDevice("fake-back"))}
+        >
+          <Text>Switch Back</Text>
+        </Button>
+        <Button
           testID="switch-missing-btn"
           onPress={() => runAction("switch-missing", () => primary.switchDevice("does-not-exist"))}
         >

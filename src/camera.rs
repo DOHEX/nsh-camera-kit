@@ -10,14 +10,16 @@ use nsh_core::element::{CallCx, Callback, Local, Stop, System, engine_id};
 use nsh_core::prelude::*;
 
 use crate::backend::{BackendSubscription, active_backend, is_surface_supported};
-use crate::channel::EventChannel;
+use crate::channel::{
+    EventChannel, LocalDirectEntry, LocalEventQueue, SyncDelivery, drain_local_queue,
+};
 use crate::types::{Authorization, CameraDevice};
 
-type DirectListener = Rc<dyn Fn(Vec<CameraDevice>)>;
 type CancelCallback = Rc<dyn Fn()>;
 
 thread_local! {
-    static DIRECT_LISTENERS: RefCell<HashMap<u64, DirectListener>> = RefCell::new(HashMap::new());
+    static DIRECT_LISTENERS: RefCell<HashMap<u64, LocalDirectEntry<Vec<CameraDevice>>>> =
+        RefCell::new(HashMap::new());
 }
 
 static NEXT_DIRECT_ID: AtomicU64 = AtomicU64::new(1);
@@ -90,12 +92,19 @@ impl Drop for TaskCancelGuard {
     }
 }
 
-/// Active subscription to [`Camera`] or `CameraSession` notifications.
+/// Active thread-local subscription to [`Camera`] or `CameraSession` notifications.
 ///
-/// Dropping this handle or calling [`CameraSubscription::unsubscribe`] stops delivery immediately.
+/// Inside an NSH engine, notifications are marshaled automatically to the engine thread so
+/// callbacks may capture `!Send` NSH signals. Outside an NSH engine, same-thread notifications run
+/// immediately while notifications emitted on other threads are buffered in FIFO order until
+/// [`CameraSubscription::drain`] is called on the subscribing thread.
+///
+/// Dropping this handle or calling [`CameraSubscription::unsubscribe`] stops delivery immediately,
+/// including for events emitted from other threads.
 #[must_use = "dropping a CameraSubscription immediately unsubscribes"]
 pub struct CameraSubscription {
     cancel: Option<Box<dyn FnOnce()>>,
+    drain: Option<Box<dyn Fn() -> usize>>,
     _not_send: PhantomData<Rc<()>>,
 }
 
@@ -103,6 +112,18 @@ impl CameraSubscription {
     pub(crate) fn new(cancel: impl FnOnce() + 'static) -> Self {
         Self {
             cancel: Some(Box::new(cancel)),
+            drain: None,
+            _not_send: PhantomData,
+        }
+    }
+
+    pub(crate) fn with_drain(
+        cancel: impl FnOnce() + 'static,
+        drain: impl Fn() -> usize + 'static,
+    ) -> Self {
+        Self {
+            cancel: Some(Box::new(cancel)),
+            drain: Some(Box::new(drain)),
             _not_send: PhantomData,
         }
     }
@@ -110,12 +131,26 @@ impl CameraSubscription {
     pub(crate) fn inert() -> Self {
         Self {
             cancel: None,
+            drain: None,
             _not_send: PhantomData,
         }
     }
 
+    /// Delivers any cross-thread notifications buffered for this subscription on the subscribing
+    /// thread in FIFO order, returning how many events were delivered.
+    ///
+    /// Inside an NSH engine, notifications are delivered automatically on the engine thread and
+    /// this method returns `0`.
+    pub fn drain(&self) -> usize {
+        if self.cancel.is_none() {
+            return 0;
+        }
+        self.drain.as_ref().map_or(0, |drain| drain())
+    }
+
     /// Stops receiving notifications immediately.
     pub fn unsubscribe(mut self) {
+        self.drain = None;
         if let Some(cancel) = self.cancel.take() {
             cancel();
         }
@@ -124,6 +159,7 @@ impl CameraSubscription {
 
 impl Drop for CameraSubscription {
     fn drop(&mut self) {
+        self.drain = None;
         if let Some(cancel) = self.cancel.take() {
             cancel();
         }
@@ -133,6 +169,55 @@ impl Drop for CameraSubscription {
 impl fmt::Debug for CameraSubscription {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CameraSubscription")
+            .field("active", &self.cancel.is_some())
+            .finish()
+    }
+}
+
+/// Active thread-safe subscription to [`Camera`] or `CameraSession` notifications.
+///
+/// Returned by [`Camera::on_devices_change_sync`] and the `CameraSession::on_*_sync` methods for
+/// standalone Rust callers outside an NSH engine. Callbacks run directly on the emitting or
+/// backend thread, serialized in order per subscription so concurrent emissions never overlap.
+///
+/// Dropping this handle or calling [`EventSubscription::unsubscribe`] from any thread stops
+/// subsequent notifications immediately and waits for any in-flight callback on another thread to
+/// return.
+#[must_use = "dropping an EventSubscription immediately unsubscribes"]
+pub struct EventSubscription {
+    cancel: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl EventSubscription {
+    pub(crate) fn new(cancel: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self {
+            cancel: Some(Box::new(cancel)),
+        }
+    }
+
+    pub(crate) fn inert() -> Self {
+        Self { cancel: None }
+    }
+
+    /// Stops receiving notifications immediately from any thread.
+    pub fn unsubscribe(mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel();
+        }
+    }
+}
+
+impl Drop for EventSubscription {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel();
+        }
+    }
+}
+
+impl fmt::Debug for EventSubscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventSubscription")
             .field("active", &self.cancel.is_some())
             .finish()
     }
@@ -157,11 +242,17 @@ impl Camera {
         active_backend().devices().await
     }
 
-    /// Subscribes `listener` to camera hotplug connect/disconnect updates.
+    /// Subscribes a thread-local `listener` to camera hotplug connect/disconnect updates.
     ///
-    /// When called inside an NSH engine, notifications are delivered on the engine thread so
-    /// listeners can safely update NSH signals. Dropping the returned [`CameraSubscription`] or
-    /// calling [`CameraSubscription::unsubscribe`] stops delivery immediately.
+    /// When called inside an NSH engine, notifications are delivered automatically on the engine
+    /// thread so listeners can safely update NSH signals. Outside an NSH engine, events emitted on
+    /// the subscribing thread run immediately while events emitted on other threads are buffered
+    /// in FIFO order until the caller invokes [`CameraSubscription::drain`] on the subscribing
+    /// thread. For immediate push delivery on backend threads without driving delivery manually,
+    /// use [`Camera::on_devices_change_sync`].
+    ///
+    /// Dropping the returned [`CameraSubscription`] or calling [`CameraSubscription::unsubscribe`]
+    /// stops delivery immediately.
     pub fn on_devices_change(listener: impl Fn(Vec<CameraDevice>) + 'static) -> CameraSubscription {
         if !is_surface_supported() {
             return CameraSubscription::inert();
@@ -173,23 +264,54 @@ impl Camera {
         }
         let id = NEXT_DIRECT_ID.fetch_add(1, Ordering::Relaxed);
         let owner_thread = std::thread::current().id();
+        let queue = Arc::new(LocalEventQueue::new());
         DIRECT_LISTENERS.with(|listeners| {
-            listeners.borrow_mut().insert(id, Rc::new(listener));
+            listeners
+                .borrow_mut()
+                .insert(id, LocalDirectEntry::new(listener));
         });
+        let observer_queue = queue.clone();
         let backend_subscription = active_backend().subscribe_devices(Arc::new(move |devices| {
-            if std::thread::current().id() != owner_thread {
-                return;
-            }
-            let callback = DIRECT_LISTENERS.with(|listeners| listeners.borrow().get(&id).cloned());
-            if let Some(callback) = callback {
-                callback(devices);
+            observer_queue.push(devices);
+            if std::thread::current().id() == owner_thread {
+                let _ = drain_local_queue(&DIRECT_LISTENERS, id, &observer_queue);
             }
         }));
-        CameraSubscription::new(move || {
+        let drain_queue = queue.clone();
+        CameraSubscription::with_drain(
+            move || {
+                queue.cancel();
+                backend_subscription.cancel();
+                DIRECT_LISTENERS.with(|listeners| {
+                    listeners.borrow_mut().remove(&id);
+                });
+            },
+            move || drain_local_queue(&DIRECT_LISTENERS, id, &drain_queue),
+        )
+    }
+
+    /// Subscribes a thread-safe `listener` to camera hotplug connect/disconnect updates.
+    ///
+    /// `listener` runs directly on whichever backend or caller thread publishes the device list,
+    /// serialized per subscription in FIFO order so standalone Rust callers outside an NSH engine
+    /// receive hotplug updates immediately without polling or calling `drain`.
+    ///
+    /// Dropping the returned [`EventSubscription`] or calling [`EventSubscription::unsubscribe`]
+    /// from any thread stops subsequent notifications immediately.
+    pub fn on_devices_change_sync(
+        listener: impl Fn(Vec<CameraDevice>) + Send + Sync + 'static,
+    ) -> EventSubscription {
+        if !is_surface_supported() {
+            return EventSubscription::inert();
+        }
+        let delivery = Arc::new(SyncDelivery::new(listener));
+        let observer_delivery = delivery.clone();
+        let backend_subscription = active_backend().subscribe_devices(Arc::new(move |devices| {
+            observer_delivery.emit(devices);
+        }));
+        EventSubscription::new(move || {
             backend_subscription.cancel();
-            DIRECT_LISTENERS.with(|listeners| {
-                listeners.borrow_mut().remove(&id);
-            });
+            delivery.cancel();
         })
     }
 

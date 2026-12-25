@@ -5,7 +5,6 @@ mod lease;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -21,8 +20,11 @@ use crate::backend::{
     CaptureStartRequest, FrameSink, PreferredPixelFormat, PreviewAttachment, PreviewViewId,
     SessionEventObserver, active_backend, is_surface_supported,
 };
-use crate::camera::CameraSubscription;
-use crate::channel::{EventChannel, StopFlag};
+use crate::camera::{CameraSubscription, EventSubscription};
+use crate::channel::{
+    EventChannel, LocalDirectEntry, LocalEventQueue, OneShot, StopFlag, SyncDelivery,
+    drain_local_queue,
+};
 use crate::error::{CameraError, CameraErrorKind};
 use crate::format::{CameraSessionConfig, ResolvedCaptureConfig, select_camera_format};
 use crate::frame::{Frame, Rotation};
@@ -35,7 +37,6 @@ use crate::types::{
 
 pub(crate) type SessionObserver = Arc<dyn Fn(CameraSessionEvent) + Send + Sync>;
 pub(crate) type PreviewObserver = Arc<dyn Fn(PreviewSnapshot) + Send + Sync>;
-type DirectSessionListener = Rc<dyn Fn(CameraSessionEvent)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct PreviewSnapshot {
@@ -58,7 +59,7 @@ impl PreviewNotification {
 }
 
 thread_local! {
-    static DIRECT_SESSION_LISTENERS: RefCell<HashMap<u64, DirectSessionListener>> =
+    static DIRECT_SESSION_LISTENERS: RefCell<HashMap<u64, LocalDirectEntry<CameraSessionEvent>>> =
         RefCell::new(HashMap::new());
 }
 
@@ -70,6 +71,78 @@ static NEXT_DIRECT_SESSION_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
 struct ActiveInterruption {
     resume_state: CameraSessionState,
     from_background: bool,
+    reconfigure_on_resume: bool,
+}
+
+impl ActiveInterruption {
+    const fn new(resume_state: CameraSessionState, from_background: bool) -> Self {
+        Self {
+            resume_state,
+            from_background,
+            reconfigure_on_resume: false,
+        }
+    }
+}
+
+struct PendingSwitchWaiter {
+    target_state: CameraSessionState,
+    slot: Arc<OneShot<Result<(), CameraError>>>,
+}
+
+struct PendingSwitch {
+    generation: u64,
+    target_state: CameraSessionState,
+    waiters: Vec<PendingSwitchWaiter>,
+}
+
+impl PendingSwitch {
+    fn new(generation: u64, target_state: CameraSessionState) -> Self {
+        Self {
+            generation,
+            target_state,
+            waiters: Vec::new(),
+        }
+    }
+
+    fn settle_all(self, result: Result<(), CameraError>) {
+        for waiter in self.waiters {
+            waiter.slot.resolve(result.clone());
+        }
+    }
+
+    fn update_target(
+        &mut self,
+        target_state: CameraSessionState,
+    ) -> (
+        Arc<OneShot<Result<(), CameraError>>>,
+        Vec<PendingSwitchWaiter>,
+    ) {
+        let mut superseded = Vec::new();
+        if self.target_state != target_state {
+            self.target_state = target_state;
+            let mut kept = Vec::new();
+            for waiter in self.waiters.drain(..) {
+                if waiter.target_state == target_state {
+                    kept.push(waiter);
+                } else {
+                    superseded.push(waiter);
+                }
+            }
+            self.waiters = kept;
+        }
+        let slot = Arc::new(OneShot::new());
+        self.waiters.push(PendingSwitchWaiter {
+            target_state,
+            slot: slot.clone(),
+        });
+        (slot, superseded)
+    }
+}
+
+fn settle_waiters(waiters: Vec<PendingSwitchWaiter>, result: Result<(), CameraError>) {
+    for waiter in waiters {
+        waiter.slot.resolve(result.clone());
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -141,9 +214,11 @@ struct SessionData {
     last_preview_snapshot: PreviewSnapshot,
     watched_device_id: Option<String>,
     controls: CameraControlsEvent,
+    backend: Option<Arc<dyn CameraBackend>>,
     capture: Option<Arc<dyn CaptureHandle>>,
     capture_token: Option<u64>,
     pausing_generation: Option<u64>,
+    pending_switch: Option<PendingSwitch>,
     frame_consumers: FrameConsumers,
     lease: Option<DeviceLease>,
     device_subscription: Option<BackendSubscription>,
@@ -169,9 +244,11 @@ impl SessionData {
             last_preview_snapshot: PreviewSnapshot::default(),
             watched_device_id: None,
             controls: CameraControlsEvent::default(),
+            backend: None,
             capture: None,
             capture_token: None,
             pausing_generation: None,
+            pending_switch: None,
             frame_consumers: FrameConsumers::new(),
             lease: None,
             device_subscription: None,
@@ -251,6 +328,7 @@ impl SessionData {
 
     fn clear_active_hardware(&mut self) -> (ReleasedHardware, Option<CameraControlsEvent>) {
         self.active = None;
+        self.backend = None;
         self.preview_rotation = Rotation::Upright;
         self.watched_device_id = None;
         self.interruption = None;
@@ -261,6 +339,7 @@ impl SessionData {
             capture: self.take_capture(),
             lease: self.lease.take(),
             device_subscription: self.device_subscription.take(),
+            pending_switch: self.pending_switch.take(),
         };
         (released, controls_reset)
     }
@@ -270,27 +349,36 @@ struct ReleasedHardware {
     capture: Option<Arc<dyn CaptureHandle>>,
     lease: Option<DeviceLease>,
     device_subscription: Option<BackendSubscription>,
+    pending_switch: Option<PendingSwitch>,
 }
 
 impl ReleasedHardware {
-    fn release_sync(self) {
-        if let Some(sub) = self.device_subscription {
-            sub.cancel();
+    fn settle_pending(&mut self, result: Result<(), CameraError>) {
+        if let Some(pending) = self.pending_switch.take() {
+            pending.settle_all(result);
         }
-        if let Some(capture) = self.capture {
-            capture.stop_sync();
-        }
-        drop(self.lease);
     }
 
-    async fn release_async(self) {
-        if let Some(sub) = self.device_subscription {
+    fn release_sync(mut self) {
+        if let Some(sub) = self.device_subscription.take() {
             sub.cancel();
         }
-        if let Some(capture) = self.capture {
+        if let Some(capture) = self.capture.take() {
+            capture.stop_sync();
+        }
+        drop(self.lease.take());
+        self.settle_pending(Err(superseded_error()));
+    }
+
+    async fn release_async(mut self) {
+        if let Some(sub) = self.device_subscription.take() {
+            sub.cancel();
+        }
+        if let Some(capture) = self.capture.take() {
             let _ = capture.stop().await;
         }
-        drop(self.lease);
+        drop(self.lease.take());
+        self.settle_pending(Err(superseded_error()));
     }
 }
 
@@ -308,10 +396,75 @@ impl Drop for PausingGuard<'_> {
     }
 }
 
+struct PendingSwitchGuard<'a> {
+    inner: &'a SessionInner,
+    generation: u64,
+    armed: bool,
+}
+
+impl<'a> PendingSwitchGuard<'a> {
+    fn new(inner: &'a SessionInner, generation: u64) -> Self {
+        Self {
+            inner,
+            generation,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingSwitchGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let cleanup = {
+            let mut data = self.inner.lock_data();
+            if data.generation != self.generation
+                || data.state == CameraSessionState::Closed
+                || data.capture.is_some()
+            {
+                return;
+            }
+            if data
+                .pending_switch
+                .as_ref()
+                .is_none_or(|pending| pending.generation != self.generation)
+            {
+                return;
+            }
+            let previous = data.state;
+            data.state = CameraSessionState::Idle;
+            let (released, controls_reset) = data.clear_active_hardware();
+            let preview = data.take_preview_notification();
+            let observers = data.snapshot_observers();
+            (
+                (previous != CameraSessionState::Idle)
+                    .then(|| CameraStateEvent::new(previous, CameraSessionState::Idle)),
+                released,
+                controls_reset,
+                preview,
+                observers,
+            )
+        };
+        let (transition, released, controls_reset, preview, observers) = cleanup;
+        released.release_sync();
+        emit_preview(preview);
+        if let Some(state_event) = transition {
+            emit_to(&observers, CameraSessionEvent::State(state_event));
+        }
+        emit_controls_if_some(&observers, controls_reset);
+    }
+}
+
 struct OpenedCapture {
     handle: Arc<dyn CaptureHandle>,
     controls: CameraControlsEvent,
     capture_token: u64,
+    paused: bool,
 }
 
 struct CloseTransition {
@@ -409,12 +562,13 @@ impl SessionInner {
     }
 
     pub(crate) fn close_sync(&self) {
-        let Some(transition) = self.begin_close() else {
+        let Some(mut transition) = self.begin_close() else {
             return;
         };
         if let Some(flag) = transition.watcher {
             flag.notify();
         }
+        transition.released.settle_pending(Err(closed_error()));
         transition.released.release_sync();
         emit_preview(transition.preview);
         emit_to(
@@ -427,7 +581,7 @@ impl SessionInner {
 
 impl Drop for SessionInner {
     fn drop(&mut self) {
-        let (released, watcher) = {
+        let (mut released, watcher) = {
             let mut data = self.lock_data();
             data.generation = data.generation.wrapping_add(1);
             data.state = CameraSessionState::Closed;
@@ -440,6 +594,7 @@ impl Drop for SessionInner {
         if let Some(flag) = watcher {
             flag.notify();
         }
+        released.settle_pending(Err(closed_error()));
         released.release_sync();
     }
 }
@@ -472,6 +627,40 @@ fn superseded_error() -> CameraError {
 
 fn is_backgrounded() -> bool {
     engine_id().is_some() && untracked(lifecycle) == Lifecycle::Background
+}
+
+struct ThreadWaker(std::thread::Thread);
+
+impl std::task::Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn drive_background_future(future: impl std::future::Future<Output = ()> + Send + 'static) {
+    if engine_id().is_some() {
+        spawn(future);
+        return;
+    }
+    let mut future = Box::pin(future);
+    let noop = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(noop);
+    if future.as_mut().poll(&mut cx).is_ready() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("nsh-camera-kit-recovery".to_owned())
+        .spawn(move || {
+            let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+            let mut cx = std::task::Context::from_waker(&waker);
+            while future.as_mut().poll(&mut cx).is_pending() {
+                std::thread::park();
+            }
+        });
 }
 
 fn validate_normalized_point(x: f64, y: f64) -> Result<NormalizedPoint, CameraError> {
@@ -1003,10 +1192,20 @@ impl CameraSession {
             let mut data = self.inner.lock_data();
             match data.state {
                 CameraSessionState::Closed => return Err(closed_error()),
-                CameraSessionState::Running => StartPlan::AlreadyRunning,
-                CameraSessionState::Paused => StartPlan::ResumePaused,
+                CameraSessionState::Running
+                    if data.capture.is_some() && data.pending_switch.is_none() =>
+                {
+                    StartPlan::AlreadyRunning
+                }
+                CameraSessionState::Paused
+                    if data.capture.is_some() && data.pending_switch.is_none() =>
+                {
+                    StartPlan::ResumePaused
+                }
                 CameraSessionState::Idle
                 | CameraSessionState::Starting
+                | CameraSessionState::Running
+                | CameraSessionState::Paused
                 | CameraSessionState::Interrupted => {
                     let previous = data.state;
                     data.generation = data.generation.wrapping_add(1);
@@ -1106,6 +1305,18 @@ impl CameraSession {
     }
 
     async fn set_paused_state(&self, paused: bool) -> Result<(), CameraError> {
+        enum PausePlan {
+            Done,
+            AwaitPendingSwitch {
+                slot: Arc<OneShot<Result<(), CameraError>>>,
+                superseded: Vec<PendingSwitchWaiter>,
+            },
+            ApplyToCapture {
+                my_gen: u64,
+                capture: Arc<dyn CaptureHandle>,
+            },
+        }
+
         let (expected_from, target_state, verb) = if paused {
             (
                 CameraSessionState::Running,
@@ -1120,24 +1331,33 @@ impl CameraSession {
             )
         };
 
-        let (my_gen, capture) = {
+        let plan = {
             let mut data = self.inner.lock_data();
             match data.state {
                 CameraSessionState::Closed => return Err(closed_error()),
-                state if state == target_state => return Ok(()),
-                state if state == expected_from => {
-                    data.generation = data.generation.wrapping_add(1);
-                    let my_gen = data.generation;
-                    let Some(capture) = data.capture.clone() else {
-                        return Err(CameraError::new(
-                            CameraErrorKind::Io,
-                            "camera session has no active capture handle",
-                        ));
-                    };
-                    if paused {
-                        data.pausing_generation = Some(my_gen);
+                CameraSessionState::Running | CameraSessionState::Paused => {
+                    let current_gen = data.generation;
+                    if let Some(pending) = data.pending_switch.as_mut()
+                        && pending.generation == current_gen
+                    {
+                        let (slot, superseded) = pending.update_target(target_state);
+                        PausePlan::AwaitPendingSwitch { slot, superseded }
+                    } else if data.state == target_state {
+                        PausePlan::Done
+                    } else {
+                        let Some(capture) = data.capture.clone() else {
+                            return Err(CameraError::new(
+                                CameraErrorKind::Io,
+                                "camera session has no active capture handle",
+                            ));
+                        };
+                        data.generation = data.generation.wrapping_add(1);
+                        let my_gen = data.generation;
+                        if paused {
+                            data.pausing_generation = Some(my_gen);
+                        }
+                        PausePlan::ApplyToCapture { my_gen, capture }
                     }
-                    (my_gen, capture)
                 }
                 state => {
                     return Err(CameraError::new(
@@ -1146,6 +1366,15 @@ impl CameraSession {
                     ));
                 }
             }
+        };
+
+        let (my_gen, capture) = match plan {
+            PausePlan::Done => return Ok(()),
+            PausePlan::AwaitPendingSwitch { slot, superseded } => {
+                settle_waiters(superseded, Err(superseded_error()));
+                return slot.wait().await;
+            }
+            PausePlan::ApplyToCapture { my_gen, capture } => (my_gen, capture),
         };
 
         let _pausing = paused.then_some(PausingGuard {
@@ -1191,6 +1420,7 @@ impl CameraSession {
                 current_gen: u64,
                 active_device_id: Option<String>,
                 capture: Option<Arc<dyn CaptureHandle>>,
+                has_pending_switch: bool,
                 config: CameraSessionConfig,
             },
         }
@@ -1230,6 +1460,9 @@ impl CameraSession {
                             resume_state,
                         }
                     } else {
+                        if let Some(interruption) = data.interruption.as_mut() {
+                            interruption.reconfigure_on_resume = true;
+                        }
                         ConfigurePlan::Done
                     }
                 }
@@ -1239,54 +1472,58 @@ impl CameraSession {
                         current_gen: data.generation,
                         active_device_id: data.active.as_ref().map(|a| a.device.id.clone()),
                         capture: data.capture.clone(),
+                        has_pending_switch: data.pending_switch.is_some(),
                         config,
                     }
                 }
             }
         };
 
-        let (current_state, current_gen, active_device_id, capture, config) = match plan {
-            ConfigurePlan::Done => return Ok(()),
-            ConfigurePlan::RestartStarting {
-                my_gen,
-                config,
-                released,
-            } => {
-                released.release_async().await;
-                self.ensure_lifecycle_watcher();
-                return self
-                    .start_for_generation(my_gen, config, CameraSessionState::Running, None)
-                    .await;
-            }
-            ConfigurePlan::ResumeBackground {
-                my_gen,
-                config,
-                resume_state,
-            } => {
-                self.ensure_lifecycle_watcher();
-                return self
-                    .start_for_generation(
-                        my_gen,
-                        config,
-                        resume_state,
-                        Some(InterruptionReason::Background),
-                    )
-                    .await;
-            }
-            ConfigurePlan::UpdateActive {
-                current_state,
-                current_gen,
-                active_device_id,
-                capture,
-                config,
-            } => (
-                current_state,
-                current_gen,
-                active_device_id,
-                capture,
-                config,
-            ),
-        };
+        let (current_state, current_gen, active_device_id, capture, has_pending_switch, config) =
+            match plan {
+                ConfigurePlan::Done => return Ok(()),
+                ConfigurePlan::RestartStarting {
+                    my_gen,
+                    config,
+                    released,
+                } => {
+                    released.release_async().await;
+                    self.ensure_lifecycle_watcher();
+                    return self
+                        .start_for_generation(my_gen, config, CameraSessionState::Running, None)
+                        .await;
+                }
+                ConfigurePlan::ResumeBackground {
+                    my_gen,
+                    config,
+                    resume_state,
+                } => {
+                    self.ensure_lifecycle_watcher();
+                    return self
+                        .start_for_generation(
+                            my_gen,
+                            config,
+                            resume_state,
+                            Some(InterruptionReason::Background),
+                        )
+                        .await;
+                }
+                ConfigurePlan::UpdateActive {
+                    current_state,
+                    current_gen,
+                    active_device_id,
+                    capture,
+                    has_pending_switch,
+                    config,
+                } => (
+                    current_state,
+                    current_gen,
+                    active_device_id,
+                    capture,
+                    has_pending_switch,
+                    config,
+                ),
+            };
 
         let backend = active_backend();
         self.preflight_access(&backend).await?;
@@ -1294,7 +1531,10 @@ impl CameraSession {
         let resolved = select_camera_format(&devices, &config)?;
 
         let pause_now = config.pause_in_background && is_backgrounded();
-        if active_device_id.as_deref() == Some(resolved.device.id.as_str()) {
+        if !has_pending_switch
+            && capture.is_some()
+            && active_device_id.as_deref() == Some(resolved.device.id.as_str())
+        {
             let my_gen = {
                 let mut data = self.inner.lock_data();
                 if data.state == CameraSessionState::Closed {
@@ -1360,7 +1600,7 @@ impl CameraSession {
     /// Switches the session to the explicit [`CameraDevice`] identified by `device_id`.
     pub async fn switch_device(&self, device_id: impl Into<String>) -> Result<(), CameraError> {
         let device_id = device_id.into();
-        let (current_state, current_gen, active_device_id, mut next_config) = {
+        let (current_state, current_gen, active_device_id, has_live_capture, mut next_config) = {
             let data = self.inner.lock_data();
             if data.state == CameraSessionState::Closed {
                 return Err(closed_error());
@@ -1369,6 +1609,7 @@ impl CameraSession {
                 data.state,
                 data.generation,
                 data.active.as_ref().map(|a| a.device.id.clone()),
+                data.capture.is_some() && data.pending_switch.is_none(),
                 data.config.clone(),
             )
         };
@@ -1417,10 +1658,15 @@ impl CameraSession {
                 return Err(superseded_error());
             }
             data.config = next_config;
+            if data.state == CameraSessionState::Interrupted
+                && let Some(interruption) = data.interruption.as_mut()
+            {
+                interruption.reconfigure_on_resume = true;
+            }
             return Ok(());
         }
 
-        if active_device_id.as_deref() == Some(device_id.as_str()) {
+        if has_live_capture && active_device_id.as_deref() == Some(device_id.as_str()) {
             let mut data = self.inner.lock_data();
             if data.state == CameraSessionState::Closed {
                 return Err(closed_error());
@@ -1429,6 +1675,11 @@ impl CameraSession {
                 return Err(superseded_error());
             }
             data.config = next_config;
+            if data.state == CameraSessionState::Interrupted
+                && let Some(interruption) = data.interruption.as_mut()
+            {
+                interruption.reconfigure_on_resume = true;
+            }
             return Ok(());
         }
 
@@ -1443,12 +1694,13 @@ impl CameraSession {
     ///
     /// Calling `close` repeatedly is idempotent and always succeeds.
     pub async fn close(&self) {
-        let Some(transition) = self.inner.begin_close() else {
+        let Some(mut transition) = self.inner.begin_close() else {
             return;
         };
         if let Some(flag) = transition.watcher {
             flag.notify();
         }
+        transition.released.settle_pending(Err(closed_error()));
         transition.released.release_async().await;
         emit_preview(transition.preview);
         emit_to(
@@ -1458,14 +1710,35 @@ impl CameraSession {
         emit_controls_if_some(&transition.observers, transition.controls_reset);
     }
 
-    /// Subscribes `listener` to all [`CameraSessionEvent`] notifications on this session.
+    /// Subscribes a thread-local `listener` to all [`CameraSessionEvent`] notifications on this
+    /// session.
+    ///
+    /// Inside an NSH engine, notifications are delivered automatically on the engine thread so
+    /// listeners can safely update NSH signals. Outside an NSH engine, events emitted on the
+    /// subscribing thread run immediately while events emitted on other threads are buffered in
+    /// FIFO order until [`CameraSubscription::drain`] is called on the subscribing thread. For
+    /// immediate push delivery on backend threads without driving delivery manually, use
+    /// [`CameraSession::on_event_sync`].
+    ///
+    /// Dropping the returned [`CameraSubscription`] or calling [`CameraSubscription::unsubscribe`]
+    /// stops delivery immediately.
     pub fn on_event(&self, listener: impl Fn(CameraSessionEvent) + 'static) -> CameraSubscription {
+        self.on_event_filtered(|_| true, listener)
+    }
+
+    fn on_event_filtered(
+        &self,
+        predicate: fn(&CameraSessionEvent) -> bool,
+        listener: impl Fn(CameraSessionEvent) + 'static,
+    ) -> CameraSubscription {
         if engine_id().is_some() {
             let cancelled = Arc::new(AtomicBool::new(false));
             let channel = Arc::new(EventChannel::new());
             let observer_channel = channel.clone();
             let unregister = self.register_observer(Arc::new(move |event| {
-                observer_channel.push(event);
+                if predicate(&event) {
+                    observer_channel.push(event);
+                }
             }));
             let unregister = Arc::new(Mutex::new(Some(unregister)));
 
@@ -1503,65 +1776,181 @@ impl CameraSession {
 
         let listener_id = NEXT_DIRECT_SESSION_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
         let owner_thread = std::thread::current().id();
+        let queue = Arc::new(LocalEventQueue::new());
         DIRECT_SESSION_LISTENERS.with(|listeners| {
             listeners
                 .borrow_mut()
-                .insert(listener_id, Rc::new(listener));
+                .insert(listener_id, LocalDirectEntry::new(listener));
         });
+        let observer_queue = queue.clone();
         let unregister = self.register_observer(Arc::new(move |event| {
-            if std::thread::current().id() != owner_thread {
+            if !predicate(&event) {
                 return;
             }
-            let callback = DIRECT_SESSION_LISTENERS
-                .with(|listeners| listeners.borrow().get(&listener_id).cloned());
-            if let Some(callback) = callback {
-                callback(event);
+            observer_queue.push(event);
+            if std::thread::current().id() == owner_thread {
+                let _ = drain_local_queue(&DIRECT_SESSION_LISTENERS, listener_id, &observer_queue);
             }
         }));
-        CameraSubscription::new(move || {
-            unregister();
-            DIRECT_SESSION_LISTENERS.with(|listeners| {
-                listeners.borrow_mut().remove(&listener_id);
-            });
+        let drain_queue = queue.clone();
+        CameraSubscription::with_drain(
+            move || {
+                queue.cancel();
+                unregister();
+                DIRECT_SESSION_LISTENERS.with(|listeners| {
+                    listeners.borrow_mut().remove(&listener_id);
+                });
+            },
+            move || drain_local_queue(&DIRECT_SESSION_LISTENERS, listener_id, &drain_queue),
+        )
+    }
+
+    /// Subscribes a thread-local `listener` to [`CameraStateEvent`] lifecycle transitions.
+    ///
+    /// Delivery semantics match [`CameraSession::on_event`]. For cross-thread push delivery
+    /// outside an NSH engine, use [`CameraSession::on_state_sync`].
+    pub fn on_state(&self, listener: impl Fn(CameraStateEvent) + 'static) -> CameraSubscription {
+        self.on_event_filtered(
+            |event| matches!(event, CameraSessionEvent::State(_)),
+            move |event| {
+                if let CameraSessionEvent::State(state_event) = event {
+                    listener(state_event);
+                }
+            },
+        )
+    }
+
+    /// Subscribes a thread-local `listener` to [`CameraErrorEvent`] notifications.
+    ///
+    /// Delivery semantics match [`CameraSession::on_event`]. For cross-thread push delivery
+    /// outside an NSH engine, use [`CameraSession::on_error_sync`].
+    pub fn on_error(&self, listener: impl Fn(CameraErrorEvent) + 'static) -> CameraSubscription {
+        self.on_event_filtered(
+            |event| matches!(event, CameraSessionEvent::Error(_)),
+            move |event| {
+                if let CameraSessionEvent::Error(error_event) = event {
+                    listener(error_event);
+                }
+            },
+        )
+    }
+
+    /// Subscribes a thread-local `listener` to [`CameraInterruptedEvent`] notifications.
+    ///
+    /// Delivery semantics match [`CameraSession::on_event`]. For cross-thread push delivery
+    /// outside an NSH engine, use [`CameraSession::on_interrupted_sync`].
+    pub fn on_interrupted(
+        &self,
+        listener: impl Fn(CameraInterruptedEvent) + 'static,
+    ) -> CameraSubscription {
+        self.on_event_filtered(
+            |event| matches!(event, CameraSessionEvent::Interrupted(_)),
+            move |event| {
+                if let CameraSessionEvent::Interrupted(interrupted_event) = event {
+                    listener(interrupted_event);
+                }
+            },
+        )
+    }
+
+    /// Subscribes a thread-local `listener` to [`CameraControlsEvent`] notifications.
+    ///
+    /// Delivery semantics match [`CameraSession::on_event`]. For cross-thread push delivery
+    /// outside an NSH engine, use [`CameraSession::on_controls_sync`].
+    pub fn on_controls(
+        &self,
+        listener: impl Fn(CameraControlsEvent) + 'static,
+    ) -> CameraSubscription {
+        self.on_event_filtered(
+            |event| matches!(event, CameraSessionEvent::Controls(_)),
+            move |event| {
+                if let CameraSessionEvent::Controls(controls_event) = event {
+                    listener(controls_event);
+                }
+            },
+        )
+    }
+
+    /// Subscribes a thread-safe `listener` to all [`CameraSessionEvent`] notifications on this
+    /// session.
+    ///
+    /// `listener` runs directly on whichever caller or backend thread emits each event, serialized
+    /// per subscription in FIFO order so standalone Rust callers outside an NSH engine observe
+    /// state changes, interruptions, recoveries, controls, and errors immediately without polling.
+    ///
+    /// Dropping the returned [`EventSubscription`] or calling [`EventSubscription::unsubscribe`]
+    /// from any thread stops subsequent notifications immediately.
+    pub fn on_event_sync(
+        &self,
+        listener: impl Fn(CameraSessionEvent) + Send + Sync + 'static,
+    ) -> EventSubscription {
+        let delivery = Arc::new(SyncDelivery::new(listener));
+        let observer_delivery = delivery.clone();
+        let unregister = Mutex::new(Some(self.register_observer(Arc::new(move |event| {
+            observer_delivery.emit(event);
+        }))));
+        EventSubscription::new(move || {
+            if let Some(cancel) = unregister
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                cancel();
+            }
+            delivery.cancel();
         })
     }
 
-    /// Subscribes `listener` to [`CameraStateEvent`] lifecycle transitions.
-    pub fn on_state(&self, listener: impl Fn(CameraStateEvent) + 'static) -> CameraSubscription {
-        self.on_event(move |event| {
+    /// Subscribes a thread-safe `listener` to [`CameraStateEvent`] lifecycle transitions.
+    ///
+    /// Delivery and unsubscription semantics match [`CameraSession::on_event_sync`].
+    pub fn on_state_sync(
+        &self,
+        listener: impl Fn(CameraStateEvent) + Send + Sync + 'static,
+    ) -> EventSubscription {
+        self.on_event_sync(move |event| {
             if let CameraSessionEvent::State(state_event) = event {
                 listener(state_event);
             }
         })
     }
 
-    /// Subscribes `listener` to [`CameraErrorEvent`] notifications.
-    pub fn on_error(&self, listener: impl Fn(CameraErrorEvent) + 'static) -> CameraSubscription {
-        self.on_event(move |event| {
+    /// Subscribes a thread-safe `listener` to [`CameraErrorEvent`] notifications.
+    ///
+    /// Delivery and unsubscription semantics match [`CameraSession::on_event_sync`].
+    pub fn on_error_sync(
+        &self,
+        listener: impl Fn(CameraErrorEvent) + Send + Sync + 'static,
+    ) -> EventSubscription {
+        self.on_event_sync(move |event| {
             if let CameraSessionEvent::Error(error_event) = event {
                 listener(error_event);
             }
         })
     }
 
-    /// Subscribes `listener` to [`CameraInterruptedEvent`] notifications.
-    pub fn on_interrupted(
+    /// Subscribes a thread-safe `listener` to [`CameraInterruptedEvent`] notifications.
+    ///
+    /// Delivery and unsubscription semantics match [`CameraSession::on_event_sync`].
+    pub fn on_interrupted_sync(
         &self,
-        listener: impl Fn(CameraInterruptedEvent) + 'static,
-    ) -> CameraSubscription {
-        self.on_event(move |event| {
+        listener: impl Fn(CameraInterruptedEvent) + Send + Sync + 'static,
+    ) -> EventSubscription {
+        self.on_event_sync(move |event| {
             if let CameraSessionEvent::Interrupted(interrupted_event) = event {
                 listener(interrupted_event);
             }
         })
     }
 
-    /// Subscribes `listener` to [`CameraControlsEvent`] notifications.
-    pub fn on_controls(
+    /// Subscribes a thread-safe `listener` to [`CameraControlsEvent`] notifications.
+    ///
+    /// Delivery and unsubscription semantics match [`CameraSession::on_event_sync`].
+    pub fn on_controls_sync(
         &self,
-        listener: impl Fn(CameraControlsEvent) + 'static,
-    ) -> CameraSubscription {
-        self.on_event(move |event| {
+        listener: impl Fn(CameraControlsEvent) + Send + Sync + 'static,
+    ) -> EventSubscription {
+        self.on_event_sync(move |event| {
             if let CameraSessionEvent::Controls(controls_event) = event {
                 listener(controls_event);
             }
@@ -1691,6 +2080,7 @@ impl CameraSession {
                     emit_interrupted: bool,
                     capture: Option<Arc<dyn CaptureHandle>>,
                     lease: Option<DeviceLease>,
+                    pending_switch: Option<PendingSwitch>,
                     observers: Vec<SessionObserver>,
                 }
 
@@ -1702,12 +2092,14 @@ impl CameraSession {
                     match data.state {
                         CameraSessionState::Running | CameraSessionState::Paused => {
                             let previous = data.state;
+                            let resume_state = data
+                                .pending_switch
+                                .as_ref()
+                                .filter(|pending| pending.generation == data.generation)
+                                .map_or(previous, |pending| pending.target_state);
                             data.generation = data.generation.wrapping_add(1);
                             data.state = CameraSessionState::Interrupted;
-                            data.interruption = Some(ActiveInterruption {
-                                resume_state: previous,
-                                from_background: true,
-                            });
+                            data.interruption = Some(ActiveInterruption::new(resume_state, true));
                             Some(BackgroundSuspension {
                                 state_event: Some(CameraStateEvent::new(
                                     previous,
@@ -1716,16 +2108,15 @@ impl CameraSession {
                                 emit_interrupted: true,
                                 capture: data.take_capture(),
                                 lease: data.lease.take(),
+                                pending_switch: data.pending_switch.take(),
                                 observers: data.snapshot_observers(),
                             })
                         }
                         CameraSessionState::Starting => {
                             data.generation = data.generation.wrapping_add(1);
                             data.state = CameraSessionState::Interrupted;
-                            data.interruption = Some(ActiveInterruption {
-                                resume_state: CameraSessionState::Running,
-                                from_background: true,
-                            });
+                            data.interruption =
+                                Some(ActiveInterruption::new(CameraSessionState::Running, true));
                             Some(BackgroundSuspension {
                                 state_event: Some(CameraStateEvent::new(
                                     CameraSessionState::Starting,
@@ -1734,6 +2125,7 @@ impl CameraSession {
                                 emit_interrupted: true,
                                 capture: data.take_capture(),
                                 lease: data.lease.take(),
+                                pending_switch: data.pending_switch.take(),
                                 observers: data.snapshot_observers(),
                             })
                         }
@@ -1743,15 +2135,13 @@ impl CameraSession {
                             let resume_state =
                                 existing.map_or(CameraSessionState::Running, |i| i.resume_state);
                             data.generation = data.generation.wrapping_add(1);
-                            data.interruption = Some(ActiveInterruption {
-                                resume_state,
-                                from_background: true,
-                            });
+                            data.interruption = Some(ActiveInterruption::new(resume_state, true));
                             Some(BackgroundSuspension {
                                 state_event: None,
                                 emit_interrupted: !was_background,
                                 capture: data.take_capture(),
                                 lease: data.lease.take(),
+                                pending_switch: data.pending_switch.take(),
                                 observers: data.snapshot_observers(),
                             })
                         }
@@ -1763,6 +2153,9 @@ impl CameraSession {
                         let _ = capture.stop().await;
                     }
                     drop(suspension.lease);
+                    if let Some(pending) = suspension.pending_switch {
+                        pending.settle_all(Err(superseded_error()));
+                    }
                     if let Some(state_event) = suspension.state_event {
                         emit_to(
                             &suspension.observers,
@@ -1820,7 +2213,24 @@ impl CameraSession {
         ended_interruption: Option<InterruptionReason>,
     ) -> Result<(), CameraError> {
         let backend = active_backend();
+        self.start_for_generation_with_backend(
+            backend,
+            my_gen,
+            config,
+            target_state,
+            ended_interruption,
+        )
+        .await
+    }
 
+    async fn start_for_generation_with_backend(
+        &self,
+        backend: Arc<dyn CameraBackend>,
+        my_gen: u64,
+        config: CameraSessionConfig,
+        target_state: CameraSessionState,
+        ended_interruption: Option<InterruptionReason>,
+    ) -> Result<(), CameraError> {
         if let Err(error) = self.preflight_access(&backend).await {
             return self.fail_start_if_current(my_gen, error);
         }
@@ -1869,6 +2279,7 @@ impl CameraSession {
             }
             data.lease = Some(lease);
             data.watched_device_id = Some(resolved.device.id.clone());
+            data.backend = Some(backend.clone());
             data.device_subscription.replace(device_sub)
         };
         if let Some(old_sub) = old_sub {
@@ -1879,6 +2290,7 @@ impl CameraSession {
             handle: capture,
             controls: applied_controls,
             capture_token,
+            ..
         } = self
             .open_capture_for_generation(&backend, my_gen, &resolved, target_state, requested_stab)
             .await?;
@@ -1921,10 +2333,8 @@ impl CameraSession {
             data.preview_rotation = capture.preview_rotation();
             let installed = capture.clone();
             data.set_capture(capture, capture_token);
-            data.interruption = startup_interruption.map(|_| ActiveInterruption {
-                resume_state: target_state,
-                from_background: false,
-            });
+            data.interruption =
+                startup_interruption.map(|_| ActiveInterruption::new(target_state, false));
             let preview = data.take_preview_notification();
             (
                 (previous != final_state).then(|| CameraStateEvent::new(previous, final_state)),
@@ -1990,14 +2400,12 @@ impl CameraSession {
                 controls.stabilization = requested_stab;
             });
             data.watched_device_id = Some(resolved.device.id.clone());
+            data.backend = Some(backend.clone());
             data.active = Some(resolved);
             let preview = data.take_preview_notification();
             let old_sub = data.device_subscription.replace(device_sub);
             let dropped_lease = data.lease.take();
-            data.interruption = Some(ActiveInterruption {
-                resume_state,
-                from_background: true,
-            });
+            data.interruption = Some(ActiveInterruption::new(resume_state, true));
             (
                 (previous != CameraSessionState::Interrupted)
                     .then(|| CameraStateEvent::new(previous, CameraSessionState::Interrupted)),
@@ -2103,23 +2511,44 @@ impl CameraSession {
             return Err(superseded_error());
         }
 
-        if target_state == CameraSessionState::Paused {
-            if let Err(error) = capture.set_paused(true).await {
+        let mut applied_paused = false;
+        loop {
+            let desired_paused = {
+                let data = self.inner.lock_data();
+                if data.generation != my_gen || data.state == CameraSessionState::Closed {
+                    drop(data);
+                    capture.stop_sync();
+                    return Err(superseded_error());
+                }
+                let desired_state = data
+                    .pending_switch
+                    .as_ref()
+                    .filter(|pending| pending.generation == my_gen)
+                    .map_or(target_state, |pending| pending.target_state);
+                desired_state == CameraSessionState::Paused
+            };
+            if desired_paused == applied_paused {
+                break;
+            }
+            if let Err(error) = capture.set_paused(desired_paused).await {
                 capture.stop_sync();
                 return self
                     .fail_start_if_current(my_gen, error)
                     .map(|()| unreachable!());
             }
-            if !self.is_current_generation(my_gen) {
-                capture.stop_sync();
-                return Err(superseded_error());
-            }
+            applied_paused = desired_paused;
+        }
+
+        if !self.is_current_generation(my_gen) {
+            capture.stop_sync();
+            return Err(superseded_error());
         }
 
         Ok(OpenedCapture {
             handle: capture,
             controls: applied_controls,
             capture_token,
+            paused: applied_paused,
         })
     }
 
@@ -2154,15 +2583,25 @@ impl CameraSession {
             }
             data.generation = data.generation.wrapping_add(1);
             let my_gen = data.generation;
+            let initial_target = data
+                .pending_switch
+                .as_ref()
+                .filter(|pending| pending.generation == expected_gen)
+                .map_or(target_state, |pending| pending.target_state);
             data.watched_device_id = Some(resolved.device.id.clone());
+            data.backend = Some(backend.clone());
             let old_released = ReleasedHardware {
                 capture: data.take_capture(),
                 lease: data.lease.replace(new_lease),
                 device_subscription: data.device_subscription.replace(device_sub),
+                pending_switch: data
+                    .pending_switch
+                    .replace(PendingSwitch::new(my_gen, initial_target)),
             };
             (my_gen, old_released)
         };
 
+        let mut switch_guard = PendingSwitchGuard::new(&self.inner, my_gen);
         old_released.release_async().await;
 
         let requested_stab = requested_stabilization(&resolved.device, &next_config);
@@ -2170,53 +2609,95 @@ impl CameraSession {
             handle: capture,
             controls: applied_controls,
             capture_token,
+            paused: mut applied_paused,
         } = self
             .open_capture_for_generation(&backend, my_gen, &resolved, target_state, requested_stab)
             .await?;
 
-        let (controls_event, interruption_event, preview, installed_capture, observers) = {
-            let mut data = self.inner.lock_data();
-            if data.generation != my_gen || data.state == CameraSessionState::Closed {
-                drop(data);
-                capture.stop_sync();
-                return Err(superseded_error());
-            }
-            data.config = next_config;
-            let controls_event = data.update_controls(|controls| *controls = applied_controls);
-            data.active = Some(resolved);
-            data.preview_rotation = capture.preview_rotation();
-            let installed = capture.clone();
-            data.set_capture(capture, capture_token);
-            let interruption_event = data.pending_startup_interruption.take().and_then(|reason| {
-                if !matches!(
-                    data.state,
-                    CameraSessionState::Running | CameraSessionState::Paused
-                ) {
-                    return None;
+        let (
+            state_transition,
+            controls_event,
+            interruption_event,
+            preview,
+            installed_capture,
+            pending_switch,
+            observers,
+        ) = loop {
+            let desired_paused = {
+                let mut data = self.inner.lock_data();
+                if data.generation != my_gen || data.state == CameraSessionState::Closed {
+                    drop(data);
+                    capture.stop_sync();
+                    return Err(superseded_error());
                 }
-                let previous = data.state;
-                data.state = CameraSessionState::Interrupted;
-                data.interruption = Some(ActiveInterruption {
-                    resume_state: previous,
-                    from_background: false,
-                });
-                Some((
-                    CameraStateEvent::new(previous, CameraSessionState::Interrupted),
-                    reason,
-                ))
-            });
-            let preview = data.take_preview_notification();
-            (
-                controls_event,
-                interruption_event,
-                preview,
-                installed,
-                data.snapshot_observers(),
-            )
+                let desired_state = data
+                    .pending_switch
+                    .as_ref()
+                    .filter(|pending| pending.generation == my_gen)
+                    .map_or(target_state, |pending| pending.target_state);
+                let desired_paused = desired_state == CameraSessionState::Paused;
+                if desired_paused != applied_paused {
+                    Some(desired_paused)
+                } else {
+                    let pending_switch = data.pending_switch.take();
+                    data.config = next_config;
+                    let controls_event =
+                        data.update_controls(|controls| *controls = applied_controls);
+                    data.active = Some(resolved);
+                    data.preview_rotation = capture.preview_rotation();
+                    let installed = capture.clone();
+                    data.set_capture(capture, capture_token);
+                    let previous_state = data.state;
+                    let startup_interruption = data.pending_startup_interruption.take();
+                    let (state_transition, interruption_event) =
+                        if let Some(reason) = startup_interruption {
+                            data.state = CameraSessionState::Interrupted;
+                            data.interruption = Some(ActiveInterruption::new(desired_state, false));
+                            (
+                                None,
+                                Some((
+                                    CameraStateEvent::new(
+                                        previous_state,
+                                        CameraSessionState::Interrupted,
+                                    ),
+                                    reason,
+                                )),
+                            )
+                        } else {
+                            data.state = desired_state;
+                            (
+                                (previous_state != desired_state)
+                                    .then(|| CameraStateEvent::new(previous_state, desired_state)),
+                                None,
+                            )
+                        };
+                    let preview = data.take_preview_notification();
+                    break (
+                        state_transition,
+                        controls_event,
+                        interruption_event,
+                        preview,
+                        installed,
+                        pending_switch,
+                        data.snapshot_observers(),
+                    );
+                }
+            };
+            if let Some(desired_paused) = desired_paused {
+                if let Err(error) = capture.set_paused(desired_paused).await {
+                    capture.stop_sync();
+                    return self.fail_start_if_current(my_gen, error);
+                }
+                applied_paused = desired_paused;
+            }
         };
 
+        switch_guard.disarm();
         installed_capture.on_previews_changed();
         emit_preview(preview);
+        if let Some(transition) = state_transition {
+            emit_to(&observers, CameraSessionEvent::State(transition));
+        }
         emit_controls_if_some(&observers, controls_event);
         if let Some((transition, reason)) = interruption_event {
             emit_to(&observers, CameraSessionEvent::State(transition));
@@ -2224,6 +2705,9 @@ impl CameraSession {
                 &observers,
                 CameraSessionEvent::Interrupted(CameraInterruptedEvent::new(true, reason)),
             );
+        }
+        if let Some(pending) = pending_switch {
+            pending.settle_all(Ok(()));
         }
 
         Ok(())
@@ -2235,7 +2719,7 @@ impl CameraSession {
     }
 
     fn fail_start_if_current(&self, my_gen: u64, error: CameraError) -> Result<(), CameraError> {
-        let (transition, released, controls_reset, preview, observers) = {
+        let (transition, mut released, controls_reset, preview, observers) = {
             let mut data = self.inner.lock_data();
             if data.generation != my_gen || data.state == CameraSessionState::Closed {
                 return Err(superseded_error());
@@ -2254,6 +2738,7 @@ impl CameraSession {
                 observers,
             )
         };
+        released.settle_pending(Err(error.clone()));
         released.release_sync();
         emit_preview(preview);
         if let Some(state_event) = transition {
@@ -2461,10 +2946,7 @@ fn handle_backend_event(
                 }
                 let previous = data.state;
                 data.state = CameraSessionState::Interrupted;
-                data.interruption = Some(ActiveInterruption {
-                    resume_state: previous,
-                    from_background: false,
-                });
+                data.interruption = Some(ActiveInterruption::new(previous, false));
                 (previous, data.snapshot_observers())
             };
             emit_to(
@@ -2482,9 +2964,17 @@ fn handle_backend_event(
         BackendSessionEvent::InterruptionEnded { reason } => {
             enum ResumeOutcome {
                 Resume(CameraSessionState, Vec<SessionObserver>),
+                Reconfigure {
+                    backend: Arc<dyn CameraBackend>,
+                    my_gen: u64,
+                    config: CameraSessionConfig,
+                    resume_state: CameraSessionState,
+                    released: ReleasedHardware,
+                },
                 DeferToBackground {
                     capture: Option<Arc<dyn CaptureHandle>>,
                     lease: Option<DeviceLease>,
+                    pending_switch: Option<PendingSwitch>,
                     observers: Vec<SessionObserver>,
                 },
             }
@@ -2509,14 +2999,30 @@ fn handle_backend_event(
                 }
                 if data.config.pause_in_background && is_backgrounded() {
                     data.generation = data.generation.wrapping_add(1);
-                    data.interruption = Some(ActiveInterruption {
-                        resume_state: active.resume_state,
-                        from_background: true,
-                    });
+                    data.interruption = Some(ActiveInterruption::new(active.resume_state, true));
                     ResumeOutcome::DeferToBackground {
                         capture: data.take_capture(),
                         lease: data.lease.take(),
+                        pending_switch: data.pending_switch.take(),
                         observers: data.snapshot_observers(),
+                    }
+                } else if active.reconfigure_on_resume {
+                    data.generation = data.generation.wrapping_add(1);
+                    let my_gen = data.generation;
+                    let config = data.config.clone();
+                    let backend = data.backend.clone().unwrap_or_else(active_backend);
+                    let released = ReleasedHardware {
+                        capture: data.take_capture(),
+                        lease: data.lease.take(),
+                        device_subscription: data.device_subscription.take(),
+                        pending_switch: data.pending_switch.take(),
+                    };
+                    ResumeOutcome::Reconfigure {
+                        backend,
+                        my_gen,
+                        config,
+                        resume_state: active.resume_state,
+                        released,
                     }
                 } else {
                     let target = active.resume_state;
@@ -2539,15 +3045,40 @@ fn handle_backend_event(
                         CameraSessionEvent::Interrupted(CameraInterruptedEvent::new(false, reason)),
                     );
                 }
+                ResumeOutcome::Reconfigure {
+                    backend,
+                    my_gen,
+                    config,
+                    resume_state,
+                    released,
+                } => {
+                    let session = CameraSession { inner };
+                    drive_background_future(async move {
+                        released.release_async().await;
+                        let _ = session
+                            .start_for_generation_with_backend(
+                                backend,
+                                my_gen,
+                                config,
+                                resume_state,
+                                Some(reason),
+                            )
+                            .await;
+                    });
+                }
                 ResumeOutcome::DeferToBackground {
                     capture,
                     lease,
+                    pending_switch,
                     observers,
                 } => {
                     if let Some(capture) = capture {
                         capture.stop_sync();
                     }
                     drop(lease);
+                    if let Some(pending) = pending_switch {
+                        pending.settle_all(Err(superseded_error()));
+                    }
                     emit_to(
                         &observers,
                         CameraSessionEvent::Interrupted(CameraInterruptedEvent::new(

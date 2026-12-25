@@ -1,7 +1,11 @@
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
+use std::rc::Rc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Poll, Waker};
+use std::thread::LocalKey;
 
 pub(crate) struct EventChannel<T> {
     state: Mutex<EventChannelState<T>>,
@@ -113,5 +117,227 @@ impl StopFlag {
             Poll::Pending
         })
         .await
+    }
+}
+
+pub(crate) struct OneShot<T> {
+    state: Mutex<(Option<T>, Option<Waker>)>,
+}
+
+impl<T> OneShot<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new((None, None)),
+        }
+    }
+
+    pub(crate) fn resolve(&self, value: T) {
+        let waker = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.0.is_some() {
+                return;
+            }
+            state.0 = Some(value);
+            state.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    pub(crate) async fn wait(&self) -> T {
+        poll_fn(|cx| {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(value) = state.0.take() {
+                return Poll::Ready(value);
+            }
+            state.1 = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+thread_local! {
+    static ACTIVE_SYNC_DELIVERIES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ActiveDeliveryGuard(usize);
+
+impl ActiveDeliveryGuard {
+    fn enter(token: usize) -> Self {
+        ACTIVE_SYNC_DELIVERIES.with(|stack| stack.borrow_mut().push(token));
+        Self(token)
+    }
+}
+
+impl Drop for ActiveDeliveryGuard {
+    fn drop(&mut self) {
+        ACTIVE_SYNC_DELIVERIES.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|&entry| entry == self.0) {
+                stack.remove(pos);
+            }
+        });
+    }
+}
+
+pub(crate) struct SyncDelivery<T> {
+    cancelled: AtomicBool,
+    deliver_lock: Mutex<()>,
+    listener: Box<dyn Fn(T) + Send + Sync>,
+}
+
+impl<T> SyncDelivery<T> {
+    pub(crate) fn new(listener: impl Fn(T) + Send + Sync + 'static) -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            deliver_lock: Mutex::new(()),
+            listener: Box::new(listener),
+        }
+    }
+
+    fn token(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
+    pub(crate) fn emit(&self, item: T) {
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let _lock = self
+            .deliver_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let _active = ActiveDeliveryGuard::enter(self.token());
+        (self.listener)(item);
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let token = self.token();
+        let is_reentrant = ACTIVE_SYNC_DELIVERIES.with(|stack| stack.borrow().contains(&token));
+        if !is_reentrant {
+            let _lock = self
+                .deliver_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+pub(crate) struct LocalDirectEntry<T> {
+    listener: Rc<dyn Fn(T)>,
+    draining: Cell<bool>,
+}
+
+impl<T> LocalDirectEntry<T> {
+    pub(crate) fn new(listener: impl Fn(T) + 'static) -> Self {
+        Self {
+            listener: Rc::new(listener),
+            draining: Cell::new(false),
+        }
+    }
+}
+
+pub(crate) fn drain_local_queue<T: 'static>(
+    table: &'static LocalKey<RefCell<HashMap<u64, LocalDirectEntry<T>>>>,
+    id: u64,
+    queue: &LocalEventQueue<T>,
+) -> usize {
+    let mut delivered = 0;
+    loop {
+        if queue.is_cancelled() {
+            break;
+        }
+        let started = table.with(|listeners| {
+            let listeners = listeners.borrow();
+            let entry = listeners.get(&id)?;
+            if entry.draining.get() {
+                return None;
+            }
+            entry.draining.set(true);
+            Some(entry.listener.clone())
+        });
+        let Some(callback) = started else {
+            break;
+        };
+        let next = queue.pop();
+        if let Some(item) = next {
+            callback(item);
+            delivered += 1;
+            table.with(|listeners| {
+                if let Some(entry) = listeners.borrow().get(&id) {
+                    entry.draining.set(false);
+                }
+            });
+        } else {
+            table.with(|listeners| {
+                if let Some(entry) = listeners.borrow().get(&id) {
+                    entry.draining.set(false);
+                }
+            });
+            break;
+        }
+    }
+    delivered
+}
+
+pub(crate) struct LocalEventQueue<T> {
+    cancelled: AtomicBool,
+    queue: Mutex<VecDeque<T>>,
+}
+
+impl<T> LocalEventQueue<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            queue: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub(crate) fn push(&self, item: T) {
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        queue.push_back(item);
+    }
+
+    pub(crate) fn pop(&self) -> Option<T> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        self.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 }
