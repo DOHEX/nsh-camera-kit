@@ -3,7 +3,6 @@ import { expect, open, test } from "nsh/test";
 const STEP_TIMEOUT = 120_000;
 const LIVE_FRAMES = 30;
 const SETTLE_MS = 1_500;
-const TOLERANCE = 0.001;
 
 type App = Awaited<ReturnType<typeof open>>;
 
@@ -97,10 +96,6 @@ function painted(preview: Preview | undefined): boolean {
   return preview !== undefined && preview.shown && preview.lumaMax > preview.lumaMin;
 }
 
-function distance(applied: string, expected: number): number {
-  return Math.abs(Number(applied) - expected);
-}
-
 async function act(app: App, id: string): Promise<string> {
   const before = Number(field(app, "action").split("|")[0]);
   await app.press(`id:${id}`);
@@ -178,13 +173,13 @@ test("the NDK Camera2 backend previews in a TextureView, lends frames, pauses, a
   await framesGrow(app, LIVE_FRAMES);
   await previewAdvances(app, 0);
 
-  expect(distance(await act(app, "zoom-max"), active.maxZoom)).toBeLessThan(TOLERANCE);
-  expect(distance(await act(app, "zoom-min"), active.minZoom)).toBeLessThan(TOLERANCE);
+  expect(Number(await act(app, "zoom-max"))).toBeCloseTo(active.maxZoom, 3);
+  expect(Number(await act(app, "zoom-min"))).toBeCloseTo(active.minZoom, 3);
   if (active.exposureBiasRange === null) {
     expect(await act(app, "bias-max")).toBe("ERR_UNSUPPORTED");
   } else {
-    expect(distance(await act(app, "bias-max"), active.exposureBiasRange.max)).toBeLessThan(TOLERANCE);
-    expect(distance(await act(app, "bias-zero"), 0)).toBeLessThan(TOLERANCE);
+    expect(Number(await act(app, "bias-max"))).toBeCloseTo(active.exposureBiasRange.max, 3);
+    expect(Number(await act(app, "bias-zero"))).toBeCloseTo(0, 3);
   }
   expect(await act(app, "torch-on")).toBe(active.hasTorch ? "ok" : "ERR_UNSUPPORTED");
   expect(await act(app, "torch-off")).toBe(active.hasTorch ? "ok" : "ERR_UNSUPPORTED");

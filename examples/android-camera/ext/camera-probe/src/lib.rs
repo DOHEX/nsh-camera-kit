@@ -1,7 +1,6 @@
 #[cfg(target_os = "android")]
 mod android;
 
-use std::cell::RefCell;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -19,6 +18,7 @@ pub struct FrameStats {
     pub luma_row_stride: u32,
     pub chroma_row_stride: u32,
     pub chroma_pixel_stride: u32,
+    #[prop(nullable)]
     pub rotation: Option<Rotation>,
     pub luma_varied: bool,
     pub timestamps_increase: bool,
@@ -56,9 +56,7 @@ static TALLY: Mutex<Tally> = Mutex::new(Tally {
     last_timestamp: None,
 });
 
-thread_local! {
-    static WATCHED: RefCell<Option<FrameSubscription>> = const { RefCell::new(None) };
-}
+static WATCHED: Mutex<Option<FrameSubscription>> = Mutex::new(None);
 
 fn tally() -> MutexGuard<'static, Tally> {
     TALLY.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -115,7 +113,9 @@ pub struct Probe;
 impl Probe {
     pub fn watch(session: CameraSession) {
         let subscription = session.on_frame(record);
-        WATCHED.with_borrow_mut(|watched| *watched = Some(subscription));
+        *WATCHED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(subscription);
     }
 
     pub fn frames() -> FrameStats {

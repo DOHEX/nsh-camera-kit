@@ -78,12 +78,15 @@ pub struct FakeActiveCapture {
     /// Active [`ExposureMode`] applied to this capture.
     pub exposure_mode: ExposureMode,
     /// Active normalized focus point-of-interest applied to this capture.
+    #[prop(nullable)]
     pub focus_point: Option<NormalizedPoint>,
     /// Active normalized exposure point-of-interest applied to this capture.
+    #[prop(nullable)]
     pub exposure_point: Option<NormalizedPoint>,
     /// Effective [`StabilizationMode`] applied to this capture.
     pub stabilization: StabilizationMode,
     /// Pixel layout the session's Frame Consumers asked this capture to deliver.
+    #[prop(nullable)]
     pub pixel_format: Option<PixelFormatKind>,
 }
 

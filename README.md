@@ -6,7 +6,7 @@ controls, coordinate projection, and live frame lending to Rust consumers.
 
 ## Status
 
-Walking skeleton for NSH `0.10.x`:
+Walking skeleton for NSH `0.11.x`:
 
 - Registers the native module under specifier `nsh-camera-kit`.
 - Exposes `Camera.available()` in both Rust (`Camera::available().await`) and TSX
