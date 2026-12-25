@@ -3,7 +3,6 @@ name = "nsh-camera-kit"
 description = "The in-app camera for Native Shell (NSH) apps, as an nshm: its preview in the layout, its frames lent to Rust, and its controls."
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.97"
 license = "Apache-2.0"
 repository = "https://github.com/DOHEX/nsh-camera-kit"
 readme = "README.md"
@@ -20,17 +19,17 @@ include = [
 ]
 
 [dependencies]
-nsh-core = "0.10"
+nsh-core = "0.11"
 
 [target.'cfg(target_os = "android")'.dependencies]
-nsh-platform-android = { version = "0.10", default-features = false }
+nsh-platform-android = { version = "0.11", default-features = false }
 libc = "0.2"
 ndk-context = "0.1"
 ndk-sys = { version = "0.6", features = ["media", "nativewindow"] }
 log = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.10", default-features = false }
+nsh-platform-linux = { version = "0.11", default-features = false }
 libc = "0.2"
 log = "0.4"
 zune-jpeg = "0.5"
@@ -95,7 +94,7 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "0.10", default-features = false }
+nsh-platform-macos = { version = "0.11", default-features = false }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSResponder",
     "NSView",
@@ -104,7 +103,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
-nsh-platform-ios = { version = "0.10", default-features = false }
+nsh-platform-ios = { version = "0.11", default-features = false }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSProcessInfo",
     "NSSet",
@@ -126,9 +125,9 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-nsh-core = { version = "0.10", features = ["declarations"] }
-nsh-engine = { version = "0.10", default-features = false }
-nsh-testing = { version = "0.10", default-features = false }
+nsh-core = { version = "0.11", features = ["declarations"] }
+nsh-engine = { version = "0.11", default-features = false }
+nsh-testing = { version = "0.11", default-features = false }
 proptest = "1.12"
 
 [package.metadata.docs.rs]

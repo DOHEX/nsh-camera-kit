@@ -6,10 +6,10 @@ publish = false
 
 [dependencies]
 nsh-camera-kit = { path = "../../../.." }
-nsh-core = "0.10"
+nsh-core = "0.11"
 
 [target.'cfg(target_os = "android")'.dependencies]
-nsh-platform-android = { version = "0.10", default-features = false }
+nsh-platform-android = { version = "0.11", default-features = false }
 ndk-sys = "0.6"
 
 [workspace]

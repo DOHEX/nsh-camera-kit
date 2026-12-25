@@ -10,6 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   rust:
@@ -19,9 +20,9 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install GTK4 development libraries
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: jdx/mise-action@v5
         with:
-          components: rustfmt, clippy
+          install_args: rust
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
@@ -29,26 +30,15 @@ jobs:
       - run: cargo test --locked
       - run: cargo package --locked
 
-  msrv:
-    name: Rust 1.97 (rust-version)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install GTK4 development libraries
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
-      - uses: dtolnay/rust-toolchain@1.97
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check --all-targets --locked
-
   wasm:
     name: Web (wasm32)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: jdx/mise-action@v5
         with:
-          targets: wasm32-unknown-unknown
-          components: clippy
+          install_args: rust
+      - run: rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --target wasm32-unknown-unknown --locked -- -D warnings
 
@@ -57,10 +47,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: jdx/mise-action@v5
         with:
-          targets: aarch64-linux-android, x86_64-linux-android
-          components: clippy
+          install_args: rust
+      - run: rustup target add aarch64-linux-android x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
       - name: Clippy and NDK link check for Android
         run: |
@@ -92,17 +82,14 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - uses: dtolnay/rust-toolchain@stable
-        id: rust
-        with:
-          targets: x86_64-linux-android
-      - uses: Swatinem/rust-cache@v2
       - uses: jdx/mise-action@v5
+      - run: rustup target add x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/cache@v6
         with:
           path: examples/android-camera/.nsh
-          key: android-camera-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock', 'examples/android-camera/ext/camera-probe/Cargo.lock') }}
-          restore-keys: android-camera-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('mise.toml') }}-
+          key: android-camera-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock', 'examples/android-camera/ext/camera-probe/Cargo.lock') }}
+          restore-keys: android-camera-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-
       - name: Package the Android example app and inspect its merged manifest
         working-directory: examples/android-camera
         run: |
@@ -123,10 +110,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: jdx/mise-action@v5
         with:
-          targets: aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim
-          components: clippy
+          install_args: rust
+      - run: rustup target add aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets --target aarch64-apple-darwin --locked -- -D warnings
       - run: cargo test --target aarch64-apple-darwin --locked
@@ -138,9 +125,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: jdx/mise-action@v5
         with:
-          components: clippy
+          install_args: rust
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked -- -D warnings
 
@@ -154,17 +141,15 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install GTK4 development libraries
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
-      - uses: dtolnay/rust-toolchain@stable
-        id: rust
-      - uses: Swatinem/rust-cache@v2
       - uses: jdx/mise-action@v5
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/cache@v6
         with:
           path: |
             examples/camera-demo/.nsh/rust/target
             examples/camera-demo/.nsh/rust-describe/target
-          key: smoke-target-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock', 'examples/camera-demo/nsh.lock') }}
-          restore-keys: smoke-target-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('mise.toml') }}-
+          key: smoke-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock', 'examples/camera-demo/nsh.lock') }}
+          restore-keys: smoke-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-
       - run: nsh check
       - name: Build TSX smoke app with zero warnings
         run: |

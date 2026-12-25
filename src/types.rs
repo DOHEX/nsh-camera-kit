@@ -126,6 +126,7 @@ pub struct CameraDevice {
     /// Whether this camera supports setting a normalized point-of-interest for exposure.
     pub supports_exposure_point: bool,
     /// Supported exposure bias range in EV stops when exposure bias is supported.
+    #[prop(nullable)]
     pub exposure_bias_range: Option<ExposureBiasRange>,
     /// Whether this camera supports hardware video stabilization.
     pub supports_stabilization: bool,
@@ -398,8 +399,10 @@ pub struct CameraControlsEvent {
     /// Active [`ExposureMode`].
     pub exposure_mode: ExposureMode,
     /// Active normalized focus point-of-interest, if one has been set.
+    #[prop(nullable)]
     pub focus_point: Option<NormalizedPoint>,
     /// Active normalized exposure point-of-interest, if one has been set.
+    #[prop(nullable)]
     pub exposure_point: Option<NormalizedPoint>,
     /// Effective [`StabilizationMode`] currently applied to capture.
     pub stabilization: StabilizationMode,
