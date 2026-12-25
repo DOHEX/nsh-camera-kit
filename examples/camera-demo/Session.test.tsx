@@ -443,3 +443,67 @@ test("Fake Camera pushFrame lends frames only to running sessions of the device 
   await app.waitFor("text:action:stop:ok");
   expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(0);
 });
+
+test("CameraSession applies switchDevice accepted during a system interruption on recovery", async () => {
+  const app = await open("./SessionHarness.tsx");
+  await app.waitFor("text:action:ready");
+  await app.fake(FAKE, "setAuthorization", ["granted"]);
+
+  const frame = {
+    width: 2,
+    height: 2,
+    pixelFormat: "bgra",
+    planes: [{ data: new Array(16).fill(12), rowStride: 8, pixelStride: 4 }],
+  };
+
+  await app.press("id:start-btn");
+  await app.waitFor("text:action:start:ok");
+  await app.waitFor(
+    "text:snap:state=running|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
+  );
+
+  await app.fake(FAKE, "injectInterruption", ["system"]);
+  await app.waitFor("text:interrupts:true:system");
+  await app.press("id:switch-front-btn");
+  await app.waitFor("text:action:switch-front:ok");
+
+  await app.fake(FAKE, "endInterruption", ["system"]);
+  await app.waitFor("text:interrupts:true:system,false:system");
+  await app.waitFor(
+    "text:snap:state=running|dev=fake-front|fmt=1280x720@15-30|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
+  );
+  const runningCaptures = (await app.fake(FAKE, "activeCaptures")) as Array<{
+    deviceId: string;
+    paused: boolean;
+  }>;
+  expect(runningCaptures).toHaveLength(1);
+  expect(runningCaptures[0].deviceId).toBe("fake-front");
+  expect(runningCaptures[0].paused).toBe(false);
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(0);
+  expect(await app.fake(FAKE, "pushFrame", ["fake-front", frame])).toBe(1);
+
+  await app.press("id:pause-btn");
+  await app.waitFor("text:action:pause:ok");
+  await app.fake(FAKE, "injectInterruption", ["system"]);
+  await app.waitFor("text:interrupts:true:system,false:system,true:system");
+  await app.press("id:switch-back-btn");
+  await app.waitFor("text:action:switch-back:ok");
+
+  await app.fake(FAKE, "endInterruption", ["system"]);
+  await app.waitFor("text:interrupts:true:system,false:system,true:system,false:system");
+  await app.waitFor(
+    "text:snap:state=paused|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
+  );
+  const pausedCaptures = (await app.fake(FAKE, "activeCaptures")) as Array<{
+    deviceId: string;
+    paused: boolean;
+  }>;
+  expect(pausedCaptures).toHaveLength(1);
+  expect(pausedCaptures[0].deviceId).toBe("fake-back");
+  expect(pausedCaptures[0].paused).toBe(true);
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(0);
+
+  await app.press("id:resume-btn");
+  await app.waitFor("text:action:resume:ok");
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(1);
+});

@@ -5,6 +5,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use nsh_core::element::{CallCx, Callback, Local, Stop, System, engine_id};
 use nsh_core::prelude::*;
@@ -90,7 +91,12 @@ impl Drop for TaskCancelGuard {
     }
 }
 
-/// Active subscription to [`Camera`] or `CameraSession` notifications.
+/// Active thread-local subscription to [`Camera`] or `CameraSession` notifications.
+///
+/// Inside an NSH engine, notifications are marshaled automatically to the engine thread so
+/// callbacks may capture `!Send` NSH signals. Outside an NSH engine, thread-local callbacks run
+/// only for events emitted on the subscribing thread; use [`Camera::device_events`] or
+/// `CameraSession::events` to receive cross-thread backend notifications.
 ///
 /// Dropping this handle or calling [`CameraSubscription::unsubscribe`] stops delivery immediately.
 #[must_use = "dropping a CameraSubscription immediately unsubscribes"]
@@ -138,6 +144,96 @@ impl fmt::Debug for CameraSubscription {
     }
 }
 
+/// Thread-safe FIFO receiver for cross-thread [`Camera`] or `CameraSession` notifications.
+///
+/// Returned by [`Camera::device_events`] and `CameraSession::events` for standalone Rust callers
+/// and downstream `nshm` worker threads running outside an NSH engine. Events emitted from any
+/// backend or caller thread are delivered in order through [`EventReceiver::next`],
+/// [`EventReceiver::recv`], [`EventReceiver::recv_timeout`], or [`EventReceiver::try_recv`].
+///
+/// Dropping this handle or calling [`EventReceiver::unsubscribe`] / [`EventReceiver::close`] from
+/// any thread immediately stops subsequent notifications and wakes any waiting reader.
+#[must_use = "dropping an EventReceiver immediately unsubscribes"]
+pub struct EventReceiver<T> {
+    channel: Arc<EventChannel<T>>,
+    cancel: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
+}
+
+impl<T> EventReceiver<T> {
+    pub(crate) fn new(
+        channel: Arc<EventChannel<T>>,
+        cancel: impl FnOnce() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            channel,
+            cancel: Mutex::new(Some(Box::new(cancel))),
+        }
+    }
+
+    pub(crate) fn closed() -> Self {
+        let channel = Arc::new(EventChannel::new());
+        channel.close();
+        Self {
+            channel,
+            cancel: Mutex::new(None),
+        }
+    }
+
+    /// Asynchronously awaits the next notification in FIFO order, returning `None` once closed.
+    pub async fn next(&self) -> Option<T> {
+        self.channel.next().await
+    }
+
+    /// Returns the next buffered notification without blocking, or `None` if empty or closed.
+    pub fn try_recv(&self) -> Option<T> {
+        self.channel.try_recv()
+    }
+
+    /// Blocks the current thread until the next notification arrives, returning `None` once closed.
+    pub fn recv(&self) -> Option<T> {
+        self.channel.recv()
+    }
+
+    /// Blocks the current thread up to `timeout` waiting for the next notification, returning
+    /// `None` on timeout or once closed.
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<T> {
+        self.channel.recv_timeout(timeout)
+    }
+
+    /// Stops receiving notifications immediately from any thread, clears buffered items, and wakes
+    /// any waiting readers.
+    pub fn close(&self) {
+        self.channel.close();
+        if let Some(cancel) = self
+            .cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            cancel();
+        }
+    }
+
+    /// Consumes this receiver and stops receiving notifications immediately from any thread.
+    pub fn unsubscribe(self) {
+        self.close();
+    }
+}
+
+impl<T> Drop for EventReceiver<T> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl<T> fmt::Debug for EventReceiver<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventReceiver")
+            .field("active", &!self.channel.is_closed())
+            .finish()
+    }
+}
+
 /// The camera subsystem entry point for availability, device discovery, hotplug observation, and authorization.
 pub struct Camera;
 
@@ -157,11 +253,15 @@ impl Camera {
         active_backend().devices().await
     }
 
-    /// Subscribes `listener` to camera hotplug connect/disconnect updates.
+    /// Subscribes a thread-local `listener` to camera hotplug connect/disconnect updates.
     ///
-    /// When called inside an NSH engine, notifications are delivered on the engine thread so
-    /// listeners can safely update NSH signals. Dropping the returned [`CameraSubscription`] or
-    /// calling [`CameraSubscription::unsubscribe`] stops delivery immediately.
+    /// When called inside an NSH engine, notifications are marshaled automatically to the engine
+    /// thread so listeners can safely update `!Send` NSH signals. Outside an NSH engine, only
+    /// updates emitted on the subscribing thread invoke `listener`; use [`Camera::device_events`]
+    /// to receive cross-thread hotplug notifications.
+    ///
+    /// Dropping the returned [`CameraSubscription`] or calling [`CameraSubscription::unsubscribe`]
+    /// stops delivery immediately.
     pub fn on_devices_change(listener: impl Fn(Vec<CameraDevice>) + 'static) -> CameraSubscription {
         if !is_surface_supported() {
             return CameraSubscription::inert();
@@ -190,6 +290,28 @@ impl Camera {
             DIRECT_LISTENERS.with(|listeners| {
                 listeners.borrow_mut().remove(&id);
             });
+        })
+    }
+
+    /// Opens a thread-safe [`EventReceiver`] stream of camera hotplug connect/disconnect updates.
+    ///
+    /// Works both inside and outside an NSH engine, delivering device-list snapshots published on
+    /// any backend thread in FIFO order via [`EventReceiver::next`], [`EventReceiver::recv`],
+    /// [`EventReceiver::recv_timeout`], or [`EventReceiver::try_recv`].
+    ///
+    /// Dropping the returned [`EventReceiver`] or calling [`EventReceiver::unsubscribe`] /
+    /// [`EventReceiver::close`] stops subsequent notifications immediately.
+    pub fn device_events() -> EventReceiver<Vec<CameraDevice>> {
+        if !is_surface_supported() {
+            return EventReceiver::closed();
+        }
+        let channel = Arc::new(EventChannel::new());
+        let observer_channel = channel.clone();
+        let backend_subscription = active_backend().subscribe_devices(Arc::new(move |devices| {
+            observer_channel.push(devices);
+        }));
+        EventReceiver::new(channel, move || {
+            backend_subscription.cancel();
         })
     }
 

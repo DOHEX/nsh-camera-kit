@@ -695,3 +695,52 @@ fn swapping_session_prop_reattaches_preview_without_stopping_either_session() ->
     )?;
     Ok(())
 }
+
+#[test]
+fn switch_during_system_interruption_updates_preview_geometry_on_recovery() -> Result<(), String> {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let session = CameraSession::new(
+        CameraSessionConfig::new()
+            .with_device_id("fake-back")
+            .with_format(CameraFormat::new(1920, 1080, 15.0, 30.0)),
+    );
+    let unused = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-front"));
+    {
+        let _guard = fake.enter();
+        block_on_ready(session.start()).map_err(|err| err.to_string())?;
+    }
+
+    let pass_first = session.clone();
+    let pass_second = unused;
+    let mut app = Headless::start(EngineConfig {
+        context: fake.engine_context(),
+        ..EngineConfig::new(Root::new::<SessionSwapProbe>(move || {
+            SessionSwapProbeProps {
+                first: Prop::from(pass_first.clone()),
+                second: Prop::from(pass_second.clone()),
+            }
+        }))
+    })
+    .map_err(|error| error.to_string())?;
+
+    app.wait_for(
+        "text:swap:320x240|1920x1080|Upright|Cover|false|-53.33,0.00,426.67,240.00;count:1",
+    )?;
+
+    fake.inject_interruption(nsh_camera_kit::InterruptionReason::System);
+    {
+        let _guard = fake.enter();
+        block_on_ready(session.switch_device("fake-front")).map_err(|err| err.to_string())?;
+    }
+    fake.end_interruption(nsh_camera_kit::InterruptionReason::System);
+
+    app.wait_for(
+        "text:swap:320x240|1280x720|Upright|Cover|true|-53.33,0.00,426.67,240.00;count:2",
+    )?;
+    let attached = fake.attached_previews();
+    assert_eq!(attached.len(), 1);
+    assert_eq!(attached[0].device_id, "fake-front");
+    assert!(attached[0].mirrored);
+    Ok(())
+}

@@ -1,10 +1,12 @@
 use std::collections::VecDeque;
 use std::future::poll_fn;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::task::{Poll, Waker};
+use std::time::{Duration, Instant};
 
 pub(crate) struct EventChannel<T> {
     state: Mutex<EventChannelState<T>>,
+    notified: Condvar,
 }
 
 struct EventChannelState<T> {
@@ -21,6 +23,7 @@ impl<T> EventChannel<T> {
                 closed: false,
                 waker: None,
             }),
+            notified: Condvar::new(),
         }
     }
 
@@ -34,6 +37,7 @@ impl<T> EventChannel<T> {
                 return;
             }
             state.queue.push_back(item);
+            self.notified.notify_one();
             state.waker.take()
         };
         if let Some(waker) = waker {
@@ -49,10 +53,79 @@ impl<T> EventChannel<T> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.closed = true;
             state.queue.clear();
+            self.notified.notify_all();
             state.waker.take()
         };
         if let Some(waker) = waker {
             waker.wake();
+        }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed
+    }
+
+    pub(crate) fn try_recv(&self) -> Option<T> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closed {
+            return None;
+        }
+        state.queue.pop_front()
+    }
+
+    pub(crate) fn recv(&self) -> Option<T> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(item) = state.queue.pop_front() {
+                return Some(item);
+            }
+            state = self
+                .notified
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    pub(crate) fn recv_timeout(&self, timeout: Duration) -> Option<T> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(item) = state.queue.pop_front() {
+                return Some(item);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (next_state, wait_result) = self
+                .notified
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next_state;
+            if wait_result.timed_out() {
+                if state.closed {
+                    return None;
+                }
+                return state.queue.pop_front();
+            }
         }
     }
 
@@ -62,11 +135,11 @@ impl<T> EventChannel<T> {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(item) = state.queue.pop_front() {
-                return Poll::Ready(Some(item));
-            }
             if state.closed {
                 return Poll::Ready(None);
+            }
+            if let Some(item) = state.queue.pop_front() {
+                return Poll::Ready(Some(item));
             }
             state.waker = Some(cx.waker().clone());
             Poll::Pending
@@ -108,6 +181,50 @@ impl StopFlag {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if state.0 {
                 return Poll::Ready(());
+            }
+            state.1 = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+pub(crate) struct OneShot<T> {
+    state: Mutex<(Option<T>, Option<Waker>)>,
+}
+
+impl<T> OneShot<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new((None, None)),
+        }
+    }
+
+    pub(crate) fn resolve(&self, value: T) {
+        let waker = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.0.is_some() {
+                return;
+            }
+            state.0 = Some(value);
+            state.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    pub(crate) async fn wait(&self) -> T {
+        poll_fn(|cx| {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(value) = state.0.take() {
+                return Poll::Ready(value);
             }
             state.1 = Some(cx.waker().clone());
             Poll::Pending
