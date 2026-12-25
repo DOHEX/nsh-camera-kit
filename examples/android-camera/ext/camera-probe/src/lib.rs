@@ -59,7 +59,9 @@ static TALLY: Mutex<Tally> = Mutex::new(Tally {
 static WATCHED: Mutex<Option<FrameSubscription>> = Mutex::new(None);
 
 fn tally() -> MutexGuard<'static, Tally> {
-    TALLY.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    TALLY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn record(frame: &Frame<'_>) {
@@ -123,7 +125,9 @@ impl Probe {
     }
 
     pub async fn previews() -> Vec<PreviewSample> {
-        run_on_main_thread(sample_previews).await.unwrap_or_default()
+        run_on_main_thread(sample_previews)
+            .await
+            .unwrap_or_default()
     }
 
     pub fn open_cameras() -> Vec<String> {

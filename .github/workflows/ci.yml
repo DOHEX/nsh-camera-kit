@@ -4,27 +4,36 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "0 2 * * 1"
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
 
 jobs:
-  rust:
-    name: Rust (Linux)
+  linux:
+    name: Linux
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install GTK4 development libraries
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
         with:
           install_args: rust
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --check
+      - run: cargo fmt --manifest-path examples/android-camera/ext/camera-probe/Cargo.toml --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
       - run: cargo test --locked
@@ -32,26 +41,30 @@ jobs:
 
   wasm:
     name: Web (wasm32)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
         with:
           install_args: rust
       - run: rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --target wasm32-unknown-unknown --locked -- -D warnings
 
   android:
-    name: Android
+    name: Android (NDK & AAR)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
         with:
           install_args: rust
       - run: rustup target add aarch64-linux-android x86_64-linux-android
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Clippy and NDK link check for Android
         run: |
           ndk="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -65,16 +78,18 @@ jobs:
           cargo clippy --target aarch64-linux-android --locked -- -D warnings
           cargo clippy --target x86_64-linux-android --locked -- -D warnings
           cargo clippy --manifest-path examples/android-camera/ext/camera-probe/Cargo.toml --target aarch64-linux-android --locked -- -D warnings
+          cargo clippy --manifest-path examples/android-camera/ext/camera-probe/Cargo.toml --target x86_64-linux-android --locked -- -D warnings
           android/check-link.sh aarch64-linux-android
           android/check-link.sh x86_64-linux-android
       - run: android/build-aar.sh --check
 
-  android-camera:
-    name: Android camera (API 34 emulator)
+  android-emulator:
+    name: Android Emulator (API 34)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install GTK4 development libraries
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       - name: Enable KVM
@@ -82,21 +97,26 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
       - run: rustup target add x86_64-linux-android
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: examples/android-camera/.nsh
-          key: android-camera-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock', 'examples/android-camera/ext/camera-probe/Cargo.lock') }}
-          restore-keys: android-camera-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-
+          cache-targets: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            examples/android-camera/target
+            examples/android-camera/.nsh
+            ~/.cache/nsh
+          key: android-emulator-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock', 'examples/android-camera/nsh.lock', 'examples/android-camera/ext/camera-probe/Cargo.lock') }}
+          restore-keys: android-emulator-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-
       - name: Package the Android example app and inspect its merged manifest
         working-directory: examples/android-camera
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           nsh package --target android --abi x86_64
           ../../android/check-apk-manifest.sh ".nsh/out/Camera Kit Android.apk"
-      - uses: reactivecircus/android-emulator-runner@v2
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
           api-level: 34
           arch: x86_64
@@ -106,15 +126,17 @@ jobs:
           script: android/run-emulator-test.sh
 
   apple:
-    name: Apple (macOS, iOS, iOS Simulator)
+    name: Apple (macOS, iOS)
+    if: github.event_name != 'schedule'
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
         with:
           install_args: rust
       - run: rustup target add aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --all-targets --target aarch64-apple-darwin --locked -- -D warnings
       - run: cargo test --target aarch64-apple-darwin --locked
       - run: cargo clippy --target aarch64-apple-ios --locked -- -D warnings
@@ -122,42 +144,65 @@ jobs:
 
   windows:
     name: Windows
+    if: github.event_name != 'schedule'
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
         with:
           install_args: rust
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
 
-  smoke:
-    name: TSX Smoke App
+  tsx:
+    name: TSX (camera-demo)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: examples/camera-demo
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install GTK4 development libraries
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
-      - uses: jdx/mise-action@v5
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v6
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
-            examples/camera-demo/.nsh/rust/target
-            examples/camera-demo/.nsh/rust-describe/target
-          key: smoke-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock', 'examples/camera-demo/nsh.lock') }}
-          restore-keys: smoke-target-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-
+            examples/camera-demo/target
+            examples/camera-demo/.nsh
+            ~/.cache/nsh
+          key: tsx-demo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock', 'examples/camera-demo/nsh.lock') }}
+          restore-keys: tsx-demo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-
       - run: nsh check
-      - name: Build TSX smoke app with zero warnings
+      - name: Build TSX demo app with zero warnings
         run: |
           output="$(nsh build 2>&1)"
           printf '%s\n' "$output"
-          if printf '%s\n' "$output" | grep -iE '(^|[[:space:]])warn([[:space:]:]|$)' >/dev/null; then
+          if printf '%s\n' "$output" | grep -iE '(^|[[:space:]])(warn|warning):' >/dev/null; then
             echo "::error::nsh build emitted warnings"
             exit 1
           fi
       - run: nsh test
+
+  deny:
+    name: Security & Licenses
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check root crate
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          arguments: --all-features --locked
+      - name: Check Android camera-probe example crate
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: examples/android-camera/ext/camera-probe/Cargo.toml
+          arguments: --all-features --locked --config deny.toml
