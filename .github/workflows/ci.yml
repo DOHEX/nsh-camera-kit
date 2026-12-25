@@ -129,7 +129,8 @@ jobs:
         with:
           install_args: rust
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --locked -- -D warnings
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
 
   smoke:
     name: TSX Smoke App

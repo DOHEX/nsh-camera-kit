@@ -22,8 +22,8 @@ controls, coordinate projection, and live frame lending to Rust consumers.
 - **Custom host & downstream `nshm` composition**: supports transitive `nsh.json` linking for
   downstream `nshm` crates (such as `nsh-scanner`) and exposes per-platform native component
   registration helpers (`register_android_components`, `register_ios_components`,
-  `register_linux_components`, `register_macos_components`) for standalone `cargo run` Rust hosts
-  and native apps embedding NSH.
+  `register_linux_components`, `register_macos_components`, `register_windows_components`) for
+  standalone `cargo run` Rust hosts and native apps embedding NSH.
 - **Platform backends**:
   - **Android**: pure Rust NDK Camera2 (`libcamera2ndk`, `AImageReader`) + stock `TextureView`
     with zero Java sources (ADR 0004) and a code-free manifest-only AAR.
@@ -32,6 +32,9 @@ controls, coordinate projection, and live frame lending to Rust consumers.
     macOS hotplug notifications, and default `NSCameraUsageDescription` / camera entitlement
     packaging metadata.
   - **Linux**: GTK4 preview widget and pure-Rust V4L2 capture behind a pluggable capture seam.
+  - **Windows**: pure-Rust Media Foundation (`windows` crate) capture with USB webcam hotplug,
+    Windows camera privacy authorization checks, hardware controls, and Direct2D
+    `NativeComponent::draw` preview compositing underneath overlaid NSH controls (ADR 0008).
   - **Unsupported targets** (Web, GPUI, TUI, iOS Simulator): degrade deterministically without
     panicking, resolving `Camera.available()` to `false`.
 - **`FakeCamera`**: dual-surface headless test double for both `nsh test` (`"nsh-camera-kit/camera"`)

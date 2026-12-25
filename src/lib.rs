@@ -21,6 +21,8 @@ mod macos;
 mod session;
 mod types;
 mod view;
+#[cfg(any(target_os = "windows", test))]
+mod windows;
 
 use nsh_core::prelude::*;
 
@@ -85,6 +87,13 @@ pub fn register_macos_components(components: &nsh_platform_macos::Components) {
     macos::register(components);
 }
 
+/// Registers `nsh-camera-kit`'s Windows native preview component for standalone `cargo run`
+/// Rust hosts, embedding apps, or explicit forwarding.
+#[cfg(target_os = "windows")]
+pub fn register_windows_components(components: &nsh_platform_windows::Components) {
+    windows::register(components);
+}
+
 #[native_components(android)]
 fn android_components(components: &nsh::Components) {
     register_android_components(components);
@@ -103,4 +112,9 @@ fn linux_components(components: &nsh_platform_linux::Components) {
 #[native_components(macos)]
 fn macos_components(components: &nsh_platform_macos::Components) {
     register_macos_components(components);
+}
+
+#[native_components(windows)]
+fn windows_components(components: &nsh_platform_windows::Components) {
+    register_windows_components(components);
 }
