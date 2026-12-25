@@ -4,8 +4,8 @@ Use this checklist to verify `examples/camera-demo` and the dogfooded `nsh-scann
 
 ## Prerequisites
 
-- Build `examples/camera-demo` with `nsh run --target <ios|android|macos>`.
-- Build `../nsh-scanner/examples/scan-demo` (branch `DOHEX/migrate-camera-kit`) with `nsh run --target <ios|android|macos>`.
+- Build `examples/camera-demo` with `nsh run --target <ios|android|macos|linux|windows>`.
+- Build `nsh-scanner`'s `examples/scan-demo` against this revision of `nsh-camera-kit` with `nsh run --target <ios|android|macos>`.
 - Confirm zero warnings on `nsh build` and clean packaging metadata (`NSCameraUsageDescription`, macOS camera entitlement, Android `CAMERA` permission and non-required camera `<uses-feature>` entries).
 
 ## 1. Explicit Authorization & Packaging
@@ -20,6 +20,8 @@ Use this checklist to verify `examples/camera-demo` and the dogfooded `nsh-scann
 - [ ] **iOS**: Live `UIView` + `AVCaptureVideoPreviewLayer` preview renders smoothly; default rear camera selects logical `multiCam` (`builtInTripleCamera` / `builtInDualWideCamera`) on Pro devices and auto-switches to macro focus at close range.
 - [ ] **Android**: Live pure-Rust NDK Camera2 + `TextureView` preview renders smoothly with no Java camera sources.
 - [ ] **macOS**: Live `NSView` + `AVCaptureVideoPreviewLayer` preview renders smoothly; plugging and unplugging a USB webcam updates the *Camera* picker immediately, and unplugging the active webcam surfaces `Camera disconnected (ENOENT)` cleanly.
+- [ ] **Linux**: Live GTK4 + V4L2 preview renders smoothly on a physical `/dev/video*` webcam; competing capture surfaces `EBUSY` cleanly.
+- [ ] **Windows**: Live Media Foundation + Direct2D preview composites cleanly underneath overlaid NSH controls; denying Windows camera privacy surfaces `EACCES`, and USB webcam hotplug updates the *Camera* picker immediately.
 - [ ] **Device switching**: Switching between back, front, ultra-wide/telephoto (where present), and external cameras updates active controls and mirrors front cameras automatically (`mirrored="auto"`).
 - [ ] **Format selection**: Switching between supported `CameraFormat` entries (e.g., 1080p vs 720p) updates preview geometry cleanly without crashing or leaking capture sessions.
 

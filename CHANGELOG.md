@@ -31,6 +31,14 @@ change of the minor version (`0.1` → `0.2`) may break, a patch release does no
   logical `multiCam` rear defaults, interruption handling, Simulator/Mac Catalyst degradation,
   and default `ios.infoPlist` metadata) and Linux backend (GTK4 preview + pure-Rust V4L2
   behind a pluggable capture seam).
+- Windows backend in pure Rust: Media Foundation (`IMFSourceReader`, `windows` crate) capture
+  with USB webcam hotplug (`CM_Register_Notification`), Windows camera privacy authorization
+  checks, runtime hardware controls, `Paused` freeze, and Direct2D
+  `NativeComponent::draw(&ID2D1DeviceContext)` preview compositing underneath overlaid NSH
+  controls (ADR 0008).
+- Cross-thread `EventReceiver<T>` APIs (`Camera::device_events()`, `CameraSession::events()`)
+  for standalone Rust and downstream `nshm` workers, plus `benches/frame_pipeline.rs` and
+  `docs/guide.md`.
 - Aligned `ViewfinderGeometry` in TSX (`#[class(interface)]`) with Rust projection methods
   (`viewToNormalized`, `viewToNormalizedClamped`, `normalizedToView`, `viewToFrame`,
   `frameToView`, `containsViewPoint`, `frameRectToView`, `viewRectToFrame`, `uprightFrameSize`),

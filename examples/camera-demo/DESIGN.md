@@ -1,6 +1,6 @@
 # Camera Demo: design standards
 
-Cross-platform Phase 1 showcase for `nsh-camera-kit` targeting Mobile (iOS, Android) and Desktop (macOS, Linux). The live camera preview is the primary surface; hardware discovery, format selection, and runtime controls stay quiet, legible, and immediately reachable without obscuring the frame.
+Cross-platform Phase 1 showcase for `nsh-camera-kit` targeting Mobile (iOS, Android) and Desktop (macOS, Linux, Windows). The live camera preview is the primary surface; hardware discovery, format selection, and runtime controls stay quiet, legible, and immediately reachable without obscuring the frame.
 
 ## Where things live
 

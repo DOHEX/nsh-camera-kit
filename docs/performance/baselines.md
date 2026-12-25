@@ -69,6 +69,7 @@ For each configuration (**Detached** and **Attached**):
 | **macOS** | Instruments or `ps -o %cpu,rss -p <pid>` / `top -pid <pid>` | `sudo powermetrics --samplers tasks --show-process-energy` (where privileged) |
 | **Android** | `adb shell top -b -d 1 -p <pid>` and `adb shell dumpsys meminfo <pkg>` | Perfetto power rails / `adb shell dumpsys batterystats --reset` before run + `dumpsys batterystats <pkg>` after run (where supported by device PMIC) |
 | **Linux** | `pidstat -u -r -p <pid> 1 60` | `powerstat` / Intel RAPL (`/sys/class/powercap`) where exposed; otherwise `N/A` |
+| **Windows** | Windows Performance Recorder (WPR) / Performance Monitor (`% Processor Time`, `Working Set - Private`) | Windows Performance Analyzer / `powercfg /srumutil` (where supported); otherwise `N/A` |
 
 ---
 
@@ -76,7 +77,7 @@ For each configuration (**Detached** and **Attached**):
 
 ### Environment & Revision
 
-- **Measured revision**: `52ae99d` (on branch `DOHEX/implement-issues-28-32`, built on `origin/main` `5cf488c` + `#28`/`#29`/`#32` fixes `19ee349` + `benches/frame_pipeline.rs`)
+- **Measured revision**: `c3080df` (`main`, PR #34 introducing `benches/frame_pipeline.rs`)
 - **Date**: 2026-12-25
 - **Toolchain**: `rustc 1.100.1 (20ddd0171 2026-11-25)` (`rust-toolchain.toml` pinned)
 - **Host OS**: `Linux 7.4.0-rc4-1-cachyos-rc x86_64`
@@ -116,3 +117,4 @@ Key takeaways from the synthetic baseline:
 | **Android** | Not attached in headless Linux CI/dev host | Detached / Attached | `N/A` (unavailable on this host) | `N/A` | `N/A` | `N/A` | `N/A` | `N/A` | Pending physical-device run (`#33`) |
 | **macOS** | Not attached in headless Linux CI/dev host | Detached / Attached | `N/A` (unavailable on this host) | `N/A` | `N/A` | `N/A` | `N/A` | `N/A` | Pending physical-device run (`#33`) |
 | **Linux (V4L2)** | No `/dev/video*` capture device verified in this run | Detached / Attached | `N/A` (no physical V4L2 camera captured) | `N/A` | `N/A` | `N/A` | `N/A` | `N/A` | Pending physical V4L2 webcam run |
+| **Windows (MF + D2D)** | Not attached in headless Linux CI/dev host | Detached / Attached | `N/A` (unavailable on this host) | `N/A` | `N/A` | `N/A` | `N/A` | `N/A` | Pending physical Windows webcam run |
