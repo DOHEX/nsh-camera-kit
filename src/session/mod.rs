@@ -2439,12 +2439,13 @@ impl CameraSession {
         stabilization: StabilizationMode,
     ) -> Result<OpenedCapture, CameraError> {
         let capture_token = NEXT_CAPTURE_TOKEN.fetch_add(1, Ordering::Relaxed);
-        {
+        let initially_paused = {
             let mut data = self.inner.lock_data();
             if data.generation == my_gen {
                 data.pending_startup_interruption = None;
             }
-        }
+            data.pending_target_state(my_gen, target_state) == CameraSessionState::Paused
+        };
         let observer = self.make_backend_event_observer(BackendEventSource {
             generation: my_gen,
             capture_token,
@@ -2456,6 +2457,7 @@ impl CameraSession {
                     format: resolved.format,
                     fps: resolved.fps,
                     stabilization,
+                    paused: initially_paused,
                     pixel_format: self.inner.preferred_pixel_format.clone(),
                     previews: self.inner.attached_previews.clone(),
                 },
@@ -2503,7 +2505,7 @@ impl CameraSession {
             return Err(superseded_error());
         }
 
-        let mut applied_paused = false;
+        let mut applied_paused = initially_paused;
         loop {
             let desired_paused = {
                 let data = self.inner.lock_data();
@@ -3445,5 +3447,307 @@ mod tests {
             vec!["state:Idle->Starting", "state:Starting->Running"]
         );
         block_on_ready(session2.close());
+    }
+
+    struct PauseRecord {
+        device_id: String,
+        started_paused: bool,
+        paused: AtomicBool,
+        set_paused_calls: Mutex<Vec<bool>>,
+    }
+
+    struct RecordingCapture {
+        record: Arc<PauseRecord>,
+    }
+
+    impl CaptureHandle for RecordingCapture {
+        fn set_paused(&self, paused: bool) -> BackendFuture<Result<(), CameraError>> {
+            self.record.paused.store(paused, Ordering::Release);
+            self.record.set_paused_calls.lock().unwrap().push(paused);
+            Box::pin(ready(Ok(())))
+        }
+
+        fn reconfigure(
+            &self,
+            _format: CameraFormat,
+            _fps: f64,
+            stabilization: StabilizationMode,
+        ) -> BackendFuture<Result<StabilizationMode, CameraError>> {
+            Box::pin(ready(Ok(stabilization)))
+        }
+
+        fn effective_stabilization(&self) -> StabilizationMode {
+            StabilizationMode::Off
+        }
+
+        fn preview_rotation(&self) -> Rotation {
+            Rotation::Upright
+        }
+
+        fn on_previews_changed(&self) {}
+
+        fn set_zoom(&self, zoom: f64) -> BackendFuture<Result<f64, CameraError>> {
+            Box::pin(ready(Ok(zoom)))
+        }
+
+        fn set_torch(&self, _mode: TorchMode) -> BackendFuture<Result<(), CameraError>> {
+            Box::pin(ready(Ok(())))
+        }
+
+        fn set_torch_level(&self, level: f64) -> BackendFuture<Result<f64, CameraError>> {
+            Box::pin(ready(Ok(level)))
+        }
+
+        fn set_focus_mode(&self, _mode: FocusMode) -> BackendFuture<Result<(), CameraError>> {
+            Box::pin(ready(Ok(())))
+        }
+
+        fn set_exposure_mode(&self, _mode: ExposureMode) -> BackendFuture<Result<(), CameraError>> {
+            Box::pin(ready(Ok(())))
+        }
+
+        fn focus_at(&self, _point: NormalizedPoint) -> BackendFuture<Result<(), CameraError>> {
+            Box::pin(ready(Ok(())))
+        }
+
+        fn expose_at(&self, _point: NormalizedPoint) -> BackendFuture<Result<(), CameraError>> {
+            Box::pin(ready(Ok(())))
+        }
+
+        fn set_exposure_bias(&self, ev: f64) -> BackendFuture<Result<f64, CameraError>> {
+            Box::pin(ready(Ok(ev)))
+        }
+
+        fn stop(&self) -> BackendFuture<Result<(), CameraError>> {
+            Box::pin(ready(Ok(())))
+        }
+
+        fn stop_sync(&self) {}
+    }
+
+    struct StartGate {
+        released: AtomicBool,
+    }
+
+    impl StartGate {
+        fn locked() -> Arc<Self> {
+            Arc::new(Self {
+                released: AtomicBool::new(false),
+            })
+        }
+
+        fn release(&self) {
+            self.released.store(true, Ordering::Release);
+        }
+    }
+
+    struct GatedStartFuture {
+        gate: Arc<StartGate>,
+        handle: Option<Arc<dyn CaptureHandle>>,
+    }
+
+    impl Future for GatedStartFuture {
+        type Output = Result<Arc<dyn CaptureHandle>, CameraError>;
+
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if self.gate.released.load(Ordering::Acquire) {
+                Poll::Ready(Ok(self.handle.take().expect("handle already resolved")))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    struct PauseTrackingBackend {
+        devices: Vec<CameraDevice>,
+        records: Mutex<Vec<Arc<PauseRecord>>>,
+        next_gate: Mutex<Option<Arc<StartGate>>>,
+    }
+
+    impl PauseTrackingBackend {
+        fn new() -> Self {
+            let format = CameraFormat::new(1280, 720, 15.0, 30.0);
+            let rear = CameraDevice::new("rear", "Rear", CameraFacing::Back, Lens::Wide)
+                .with_default(true)
+                .with_formats(vec![format]);
+            let front = CameraDevice::new("front", "Front", CameraFacing::Front, Lens::Wide)
+                .with_formats(vec![format]);
+            Self {
+                devices: vec![rear, front],
+                records: Mutex::new(Vec::new()),
+                next_gate: Mutex::new(None),
+            }
+        }
+
+        fn records(&self) -> Vec<Arc<PauseRecord>> {
+            self.records.lock().unwrap().clone()
+        }
+
+        fn gate_next_start(&self, gate: Arc<StartGate>) {
+            *self.next_gate.lock().unwrap() = Some(gate);
+        }
+    }
+
+    impl CameraBackend for PauseTrackingBackend {
+        fn backend_id(&self) -> BackendId {
+            BackendId::new(998)
+        }
+
+        fn available(&self) -> BackendFuture<bool> {
+            Box::pin(ready(true))
+        }
+
+        fn devices(&self) -> BackendFuture<Vec<CameraDevice>> {
+            Box::pin(ready(self.devices.clone()))
+        }
+
+        fn subscribe_devices(&self, _observer: DevicesObserver) -> BackendSubscription {
+            BackendSubscription::inert()
+        }
+
+        fn authorization(&self) -> BackendFuture<Authorization> {
+            Box::pin(ready(Authorization::Granted))
+        }
+
+        fn request_authorization(&self) -> BackendFuture<Authorization> {
+            Box::pin(ready(Authorization::Granted))
+        }
+
+        fn start_capture(
+            &self,
+            request: CaptureStartRequest,
+            _observer: SessionEventObserver,
+            _frames: FrameSink,
+        ) -> BackendFuture<Result<Arc<dyn CaptureHandle>, CameraError>> {
+            let record = Arc::new(PauseRecord {
+                device_id: request.device_id,
+                started_paused: request.paused,
+                paused: AtomicBool::new(request.paused),
+                set_paused_calls: Mutex::new(Vec::new()),
+            });
+            self.records.lock().unwrap().push(record.clone());
+            let handle: Arc<dyn CaptureHandle> = Arc::new(RecordingCapture { record });
+            if let Some(gate) = self.next_gate.lock().unwrap().take() {
+                return Box::pin(GatedStartFuture {
+                    gate,
+                    handle: Some(handle),
+                });
+            }
+            Box::pin(ready(Ok(handle)))
+        }
+    }
+
+    #[test]
+    fn paused_session_reopens_paused_after_background_interruption() {
+        let _serial = lock_global_backend_for_test();
+
+        let backend = Arc::new(PauseTrackingBackend::new());
+        let _guard = BackendGuard(install_global_backend(Some(backend.clone())));
+
+        let session = CameraSession::new(CameraSessionConfig::new().with_pause_in_background(true));
+        block_on_ready(session.start()).expect("initial start succeeds");
+        block_on_ready(session.pause()).expect("pause succeeds");
+        assert_eq!(session.state(), CameraSessionState::Paused);
+
+        block_on_ready(session.handle_app_lifecycle(Lifecycle::Background));
+        assert_eq!(session.state(), CameraSessionState::Interrupted);
+
+        block_on_ready(session.handle_app_lifecycle(Lifecycle::Active));
+        assert_eq!(session.state(), CameraSessionState::Paused);
+
+        let records = backend.records();
+        assert_eq!(records.len(), 2);
+        assert!(!records[0].started_paused);
+        assert!(records[1].started_paused);
+        assert!(records[1].paused.load(Ordering::Acquire));
+        assert!(records[1].set_paused_calls.lock().unwrap().is_empty());
+
+        block_on_ready(session.resume()).expect("resume after background succeeds");
+        assert_eq!(session.state(), CameraSessionState::Running);
+        assert!(!records[1].paused.load(Ordering::Acquire));
+        assert_eq!(*records[1].set_paused_calls.lock().unwrap(), vec![false]);
+
+        block_on_ready(session.close());
+    }
+
+    #[test]
+    fn paused_device_switch_opens_paused_and_reconciles_concurrent_resume() {
+        let _serial = lock_global_backend_for_test();
+
+        let backend = Arc::new(PauseTrackingBackend::new());
+        let _guard = BackendGuard(install_global_backend(Some(backend.clone())));
+
+        let session = CameraSession::new(
+            CameraSessionConfig::new()
+                .with_device_id("rear")
+                .with_pause_in_background(false),
+        );
+        block_on_ready(session.start()).expect("initial start succeeds");
+        block_on_ready(session.pause()).expect("pause succeeds");
+
+        block_on_ready(
+            session.configure(
+                CameraSessionConfig::new()
+                    .with_device_id("front")
+                    .with_pause_in_background(false),
+            ),
+        )
+        .expect("switch while paused succeeds");
+        assert_eq!(session.state(), CameraSessionState::Paused);
+        let after_first_switch = backend.records();
+        assert_eq!(after_first_switch.len(), 2);
+        assert_eq!(after_first_switch[1].device_id, "front");
+        assert!(after_first_switch[1].started_paused);
+        assert!(after_first_switch[1].paused.load(Ordering::Acquire));
+        assert!(
+            after_first_switch[1]
+                .set_paused_calls
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+
+        let gate = StartGate::locked();
+        backend.gate_next_start(gate.clone());
+        let mut switch_fut = Box::pin(
+            session.configure(
+                CameraSessionConfig::new()
+                    .with_device_id("rear")
+                    .with_pause_in_background(false),
+            ),
+        );
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(
+            Pin::as_mut(&mut switch_fut).poll(&mut cx),
+            Poll::Pending
+        ));
+
+        let mid_switch = backend.records();
+        assert_eq!(mid_switch.len(), 3);
+        assert_eq!(mid_switch[2].device_id, "rear");
+        assert!(mid_switch[2].started_paused);
+
+        let mut resume_fut = Box::pin(session.resume());
+        assert!(matches!(
+            Pin::as_mut(&mut resume_fut).poll(&mut cx),
+            Poll::Pending
+        ));
+
+        gate.release();
+        match Pin::as_mut(&mut switch_fut).poll(&mut cx) {
+            Poll::Ready(Ok(())) => {}
+            other => panic!("expected switch to complete cleanly, got {other:?}"),
+        }
+        match Pin::as_mut(&mut resume_fut).poll(&mut cx) {
+            Poll::Ready(Ok(())) => {}
+            other => panic!("expected concurrent resume to succeed, got {other:?}"),
+        }
+
+        assert_eq!(session.state(), CameraSessionState::Running);
+        assert!(!mid_switch[2].paused.load(Ordering::Acquire));
+        assert_eq!(*mid_switch[2].set_paused_calls.lock().unwrap(), vec![false]);
+
+        block_on_ready(session.close());
     }
 }

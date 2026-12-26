@@ -7,6 +7,13 @@ change of the minor version (`0.1` → `0.2`) may break, a patch release does no
 
 ## [Unreleased]
 
+### Fixed
+
+- Opening capture hardware directly in the paused state when resuming a `Paused` `CameraSession`
+  from the background or switching devices while paused, preventing a live preview frame from
+  flashing before `set_paused(true)` runs while still reconciling concurrent `resume()` calls
+  made during device open.
+
 ## [0.1.0] - 2026-12-25
 
 ### Added

@@ -156,7 +156,7 @@ impl LinuxCaptureHandle {
         frames: FrameSink,
     ) -> Result<Arc<dyn CaptureHandle>, CameraError> {
         let capture_id = CaptureId::new(NEXT_CAPTURE_ID.fetch_add(1, Ordering::Relaxed));
-        let paused = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(request.paused));
         let stopped = Arc::new(AtomicBool::new(false));
         let initial_preference = request.pixel_format.get();
         let applied_preference = Arc::new(AtomicU8::new(encode_pixel_format_preference(
@@ -671,6 +671,7 @@ mod tests {
                 format: CameraFormat::new(1280, 720, 15.0, 30.0),
                 fps: 30.0,
                 stabilization: StabilizationMode::Off,
+                paused: false,
                 pixel_format: preferred.clone(),
                 previews,
             },
@@ -815,5 +816,46 @@ mod tests {
             .iter()
             .any(|event| matches!(event, CameraSessionEvent::Error(err) if err.code == ENOENT));
         assert!(saw_enoent, "expected ENOENT error event on hotplug unplug");
+    }
+
+    #[test]
+    fn linux_capture_starts_paused_without_delivering_frames() {
+        let provider = StubProvider::new(vec![sample_device("v4l2:usb-0")]);
+        let backend = LinuxBackend::with_provider(BackendId::new(102), provider.clone());
+        let previews = Arc::new(AttachedPreviews::new());
+        let preferred = Arc::new(PreferredPixelFormat::new());
+        let received_frames = Arc::new(AtomicUsize::new(0));
+        let received_for_sink = received_frames.clone();
+
+        let handle = block_on_ready(backend.start_capture(
+            CaptureStartRequest {
+                device_id: "v4l2:usb-0".to_owned(),
+                format: CameraFormat::new(1280, 720, 15.0, 30.0),
+                fps: 30.0,
+                stabilization: StabilizationMode::Off,
+                paused: true,
+                pixel_format: preferred,
+                previews,
+            },
+            Arc::new(|_| {}),
+            Arc::new(move |_frame| {
+                received_for_sink.fetch_add(1, Ordering::Relaxed);
+                true
+            }),
+        ))
+        .expect("paused capture starts");
+
+        let bgra = vec![0u8; 4 * 2 * 4];
+        let frame = Frame::new(4, 2, PixelFormat::Bgra(Plane::new(&bgra, 16, 4)))
+            .unwrap()
+            .with_timestamp(Duration::from_millis(16));
+        provider.emit_frame(&frame);
+        assert_eq!(received_frames.load(Ordering::Relaxed), 0);
+
+        block_on_ready(handle.set_paused(false)).unwrap();
+        provider.emit_frame(&frame);
+        assert_eq!(received_frames.load(Ordering::Relaxed), 1);
+
+        block_on_ready(handle.stop()).unwrap();
     }
 }

@@ -113,6 +113,7 @@ pub(crate) struct CaptureStartRequest {
     pub(crate) format: CameraFormat,
     pub(crate) fps: f64,
     pub(crate) stabilization: StabilizationMode,
+    pub(crate) paused: bool,
     pub(crate) pixel_format: Arc<PreferredPixelFormat>,
     pub(crate) previews: Arc<AttachedPreviews>,
 }

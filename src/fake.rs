@@ -465,7 +465,7 @@ impl FakeCameraState {
             device_id: request.device_id,
             format: request.format,
             fps: request.fps,
-            paused: false,
+            paused: request.paused,
             controls,
             pixel_format: request.pixel_format,
             previews: request.previews,

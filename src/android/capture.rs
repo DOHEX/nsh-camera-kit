@@ -902,7 +902,7 @@ impl AndroidCapture {
             state: Mutex::new(CaptureState {
                 format: request.format,
                 controls: Controls::new(request.fps, request.stabilization),
-                paused: false,
+                paused: request.paused,
                 stopped: false,
                 hardware: None,
                 recovery: None,
