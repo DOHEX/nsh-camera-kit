@@ -678,9 +678,17 @@ test("CameraSession preserves cross-kind event order, supports re-entrant unsubs
   await app.waitFor(
     "text:ordered:s:idle->starting,s:starting->running,c:z=8,s:running->interrupted,i:true:system,s:interrupted->running,i:false:system,s:running->idle,c:z=1,e:ENOENT:deviceNotFound",
   );
+  expect(
+    app.shows(
+      "text:states:idle->starting,starting->running,running->interrupted,interrupted->running,running->idle",
+    ),
+  ).toBe(true);
+  expect(app.shows("text:interrupts:true:system,false:system")).toBe(true);
+  expect(app.shows("text:controls-count:2")).toBe(true);
+  expect(app.shows("text:errors:ENOENT:deviceNotFound")).toBe(true);
 
   await app.press("id:test-reentrant-btn");
-  await app.waitFor("text:reentrant:self=1|sib=1|seen=1.5@running:1.5");
+  await app.waitFor("text:reentrant:self=1|sib2=no|stateAfter=0|seen=1.5@running:1.5");
 
   await app.press("id:test-dispose-events-btn");
   await app.waitFor("text:dispose-events:first=0|second=0");

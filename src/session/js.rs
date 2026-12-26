@@ -24,6 +24,15 @@ struct JsSubscriptionEntry {
     handle: Arc<EngineSubscriptionHandle>,
 }
 
+impl JsSubscriptionEntry {
+    fn cancel(&self) {
+        self.handle.cancel();
+        if let Some(locals) = self.locals.upgrade() {
+            locals.remove_subscription(self.local_id);
+        }
+    }
+}
+
 impl JsValue for RustCameraSession {
     fn ts_type(types: &mut TsTypes) -> String {
         types.class(<CameraSession as Class>::DEF)
@@ -50,6 +59,14 @@ struct JsCameraSessions {
     next_id: Cell<u64>,
     sessions: RefCell<Vec<(u64, Weak<SessionInner>)>>,
     subscriptions: RefCell<Vec<(u64, Arc<EngineSubscriptionHandle>)>>,
+}
+
+impl JsCameraSessions {
+    fn remove_subscription(&self, id: u64) {
+        self.subscriptions
+            .borrow_mut()
+            .retain(|(entry_id, _)| *entry_id != id);
+    }
 }
 
 impl Local for JsCameraSessions {
@@ -181,13 +198,7 @@ impl Drop for CameraSession {
     fn drop(&mut self) {
         let active = std::mem::take(&mut *self.subscriptions.borrow_mut());
         for entry in active {
-            entry.handle.cancel();
-            if let Some(locals) = entry.locals.upgrade() {
-                locals
-                    .subscriptions
-                    .borrow_mut()
-                    .retain(|(entry_id, _)| *entry_id != entry.local_id);
-            }
+            entry.cancel();
         }
         if let Some((id, locals)) = self.local_id.take()
             && let Some(locals) = locals.upgrade()
@@ -446,10 +457,7 @@ impl CameraSession {
                 subs.borrow_mut().retain(|entry| entry.id != sub_id);
             }
             if let Some(locals) = weak_locals.upgrade() {
-                locals
-                    .subscriptions
-                    .borrow_mut()
-                    .retain(|(entry_id, _)| *entry_id != local_sub_id);
+                locals.remove_subscription(local_sub_id);
             }
         })
     }

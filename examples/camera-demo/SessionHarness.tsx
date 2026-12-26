@@ -183,11 +183,14 @@ function SessionHarness() {
   const testReentrantUnsubscribe = () => {
     void (async () => {
       const local = new CameraSession({ deviceId: "fake-front" });
+      await local.start();
       let selfHits = 0;
-      let siblingHits = 0;
+      let sibSaw2 = false;
+      let stateAfterUnsub = 0;
       let seen = "none";
       let stopSelf: (() => void) | null = null;
       let stopSibling: (() => void) | null = null;
+      let stopLocalState: (() => void) | null = null;
       let resolveFirst: (() => void) | null = null;
       const firstSeen = new Promise<void>((resolve) => {
         resolveFirst = resolve;
@@ -199,18 +202,28 @@ function SessionHarness() {
         stopSelf = null;
         stopSibling?.();
         stopSibling = null;
+        stopLocalState?.();
+        stopLocalState = null;
         resolveFirst?.();
       });
-      stopSibling = local.on("controls", () => {
-        siblingHits += 1;
+      stopSibling = local.on("controls", (ev: CameraControlsEvent) => {
+        if (ev.zoom === 2) {
+          sibSaw2 = true;
+        }
       });
-      await local.start();
+      stopLocalState = local.on("state", () => {
+        stateAfterUnsub += 1;
+      });
       await local.setZoom(1.5);
       await firstSeen;
       await local.setZoom(2.0);
+      await local.pause();
+      await local.stop();
       await new Promise((resolve) => setTimeout(resolve, 25));
       await local.close();
-      reentrantResult.set(`self=${selfHits}|sib=${siblingHits}|seen=${seen}`);
+      reentrantResult.set(
+        `self=${selfHits}|sib2=${sibSaw2 ? "yes" : "no"}|stateAfter=${stateAfterUnsub}|seen=${seen}`,
+      );
     })().catch((err: unknown) => {
       reentrantResult.set(`err:${describeError(err)}`);
     });
@@ -220,6 +233,7 @@ function SessionHarness() {
     void (async () => {
       const first = new CameraSession({ deviceId: "fake-front" });
       await first.start();
+      await first.setZoom(1.5);
       let firstAfter = 0;
       const stopFirstState = first.on("state", () => {
         firstAfter += 1;
@@ -227,12 +241,21 @@ function SessionHarness() {
       const stopFirstControls = first.on("controls", () => {
         firstAfter += 1;
       });
+      const stopFirstInterrupted = first.on("interrupted", () => {
+        firstAfter += 1;
+      });
+      const stopFirstError = first.on("error", () => {
+        firstAfter += 1;
+      });
       first.dispose();
       stopFirstState();
       stopFirstControls();
+      stopFirstInterrupted();
+      stopFirstError();
 
       const second = new CameraSession({ deviceId: "fake-front" });
       await second.start();
+      await second.setZoom(1.5);
       let secondAfter = 0;
       const stopSecondState = second.on("state", () => {
         secondAfter += 1;
@@ -240,9 +263,17 @@ function SessionHarness() {
       const stopSecondControls = second.on("controls", () => {
         secondAfter += 1;
       });
+      const stopSecondInterrupted = second.on("interrupted", () => {
+        secondAfter += 1;
+      });
+      const stopSecondError = second.on("error", () => {
+        secondAfter += 1;
+      });
       second[Symbol.dispose]();
       stopSecondState();
       stopSecondControls();
+      stopSecondInterrupted();
+      stopSecondError();
 
       await new Promise((resolve) => setTimeout(resolve, 25));
       disposeEventsResult.set(`first=${firstAfter}|second=${secondAfter}`);
