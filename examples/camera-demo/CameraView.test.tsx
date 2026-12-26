@@ -151,3 +151,88 @@ test("CameraView renders an empty container preserving overlaid children on unsu
   await app.waitFor("text:state:idle;action:ready;taps:1");
   expect(await app.fake(FAKE, "attachedPreviews")).toEqual([]);
 });
+
+test("CameraView rebinding detaches old session, ignores stale updates, and keeps overlays interactive", async () => {
+  const app = await open("./CameraViewHarness.tsx");
+  await app.waitFor("text:state:idle;action:ready;taps:0");
+  await app.fake(FAKE, "setAuthorization", ["granted"]);
+
+  await app.press("id:start-btn");
+  await app.waitFor("text:state:running;action:start:ok;taps:0");
+  await app.waitFor(
+    "text:geo:400x300|1920x1080|upright|cover|false|-66.67,0.00,533.33,300.00;main:1;overlay:0",
+  );
+  await app.press("id:start-secondary-btn");
+  await app.waitFor("text:state:running;action:start-secondary:ok;taps:0");
+  expect(await app.fake(FAKE, "captureStartCount")).toBe(2);
+
+  await app.press("id:overlay-shutter");
+  await app.waitFor("text:state:running;action:start-secondary:ok;taps:1");
+
+  await app.press("id:swap-session-btn");
+  await app.waitFor(
+    "text:geo:400x300|1280x720|upright|cover|true|-66.67,0.00,533.33,300.00;main:2;overlay:0",
+  );
+
+  await app.press("id:reconfigure-btn");
+  await app.waitFor("text:state:running;action:reconfigure:ok;taps:1");
+  await app.press("id:stop-btn");
+  await app.waitFor("text:state:idle;action:stop:ok;taps:1");
+
+  await app.fake(FAKE, "setPreviewRotation", ["clockwise90"]);
+  await app.waitFor(
+    "text:geo:400x300|1280x720|clockwise90|cover|true|0.00,-205.56,400.00,711.11;main:3;overlay:0",
+  );
+
+  await app.press("id:overlay-shutter");
+  await app.waitFor("text:state:idle;action:stop:ok;taps:2");
+  const previews = (await app.fake(FAKE, "attachedPreviews")) as Array<{
+    deviceId: string;
+    active: boolean;
+  }>;
+  expect(previews).toHaveLength(1);
+  expect(previews[0].deviceId).toBe("fake-front");
+  expect(previews[0].active).toBe(true);
+});
+
+test("Detached CameraView stops receiving updates during interruption recovery and session close", async () => {
+  const app = await open("./CameraViewHarness.tsx");
+  await app.waitFor("text:state:idle;action:ready;taps:0");
+  await app.fake(FAKE, "setAuthorization", ["granted"]);
+
+  await app.press("id:start-btn");
+  await app.waitFor("text:state:running;action:start:ok;taps:0");
+  await app.press("id:toggle-overlay-btn");
+  await app.waitFor(
+    "text:geo:400x300|1920x1080|upright|cover|false|-66.67,0.00,533.33,300.00;main:1;overlay:1",
+  );
+
+  await app.press("id:overlay-action-btn");
+  await app.waitFor("text:overlayTaps:1");
+
+  await app.fake(FAKE, "injectInterruption", ["system"]);
+  await app.waitFor("text:state:interrupted;action:start:ok;taps:0");
+  await app.press("id:toggle-main-btn");
+  await app.press("id:switch-front-btn");
+  await app.waitFor("text:state:interrupted;action:switch-front:ok;taps:0");
+  await app.fake(FAKE, "endInterruption", ["system"]);
+  await app.waitFor("text:state:running;action:switch-front:ok;taps:0");
+  await app.waitFor(
+    "text:geo:400x300|1920x1080|upright|cover|false|-66.67,0.00,533.33,300.00;main:1;overlay:2",
+  );
+
+  await app.press("id:overlay-action-btn");
+  await app.waitFor("text:overlayTaps:2");
+
+  const previews = (await app.fake(FAKE, "attachedPreviews")) as Array<{
+    deviceId: string;
+    active: boolean;
+  }>;
+  expect(previews).toHaveLength(1);
+  expect(previews[0].deviceId).toBe("fake-front");
+  expect(previews[0].active).toBe(true);
+
+  await app.press("id:close-btn");
+  await app.waitFor("text:state:closed;action:close:ok;taps:0");
+  expect(await app.fake(FAKE, "attachedPreviews")).toEqual([]);
+});

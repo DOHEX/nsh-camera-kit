@@ -51,8 +51,13 @@ function CameraViewHarness() {
     deviceId: "fake-back",
     format: { width: 1920, height: 1080, minFps: 15, maxFps: 30 },
   });
+  const secondarySession = new CameraSession({
+    deviceId: "fake-front",
+    format: { width: 1280, height: 720, minFps: 15, maxFps: 30 },
+  });
 
   const sessionState = signal<CameraSessionState>(session.state);
+  const useSecondary = signal<boolean>(false);
   const fit = signal<CameraViewFit | undefined>(undefined);
   const mirrored = signal<CameraViewMirror | undefined>(undefined);
   const tall = signal<boolean>(false);
@@ -64,6 +69,7 @@ function CameraViewHarness() {
   const mainGeoCount = signal<number>(0);
   const overlayGeoCount = signal<number>(0);
   const shutterTaps = signal<number>(0);
+  const overlayTaps = signal<number>(0);
   const action = signal<string>("ready");
 
   session.on("state", (ev) => {
@@ -87,6 +93,9 @@ function CameraViewHarness() {
       <Text testID="status" class="text-xs text-foreground">
         {`state:${sessionState()};action:${action()};taps:${shutterTaps()}`}
       </Text>
+      <Text testID="overlay-taps" class="text-xs text-foreground">
+        {`overlayTaps:${overlayTaps()}`}
+      </Text>
       <Text testID="geometry" class="text-xs text-foreground">
         {`geo:${formatGeometry(mainGeo())};main:${mainGeoCount()};overlay:${overlayGeoCount()}`}
       </Text>
@@ -99,7 +108,7 @@ function CameraViewHarness() {
 
       <If when={showMain()}>
         <CameraView
-          session={session}
+          session={useSecondary() ? secondarySession : session}
           fit={fit()}
           mirrored={mirrored()}
           accessibilityLabel="Main camera preview"
@@ -130,7 +139,12 @@ function CameraViewHarness() {
             overlayGeoCount.update((n) => n + 1);
           }}
         >
-          <Text>FullscreenOverlay</Text>
+          <Button
+            testID="overlay-action-btn"
+            onPress={() => overlayTaps.update((n) => n + 1)}
+          >
+            <Text>FullscreenOverlay</Text>
+          </Button>
         </CameraView>
       </If>
 
@@ -198,6 +212,18 @@ function CameraViewHarness() {
         </Button>
         <Button testID="toggle-defaults-btn" onPress={() => showDefaultsView.update((v) => !v)}>
           <Text>Toggle Defaults</Text>
+        </Button>
+        <Button
+          testID="start-secondary-btn"
+          onPress={() => runAction("start-secondary", () => secondarySession.start())}
+        >
+          <Text>Start Secondary</Text>
+        </Button>
+        <Button testID="swap-session-btn" onPress={() => useSecondary.update((v) => !v)}>
+          <Text>Swap Session</Text>
+        </Button>
+        <Button testID="close-btn" onPress={() => runAction("close", () => session.close())}>
+          <Text>Close</Text>
         </Button>
       </View>
     </View>

@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use nsh_camera_kit::{
-    Authorization, CameraFormat, CameraSession, CameraSessionConfig, CameraSessionState,
-    CameraViewFit, CameraViewMirror, FAKE_NAME, FakeAttachedPreview, FakeCamera, Frame,
-    PixelFormat, Plane, Rotation, ViewRect, ViewfinderGeometry, camera_view,
+    Authorization, CameraFacing, CameraFormat, CameraSession, CameraSessionConfig,
+    CameraSessionState, CameraViewFit, CameraViewMirror, FAKE_NAME, FakeAttachedPreview,
+    FakeCamera, Frame, InterruptionReason, PixelFormat, Plane, Rotation, ViewRect,
+    ViewfinderGeometry, camera_view,
 };
 use nsh_core::JsonValue;
 use nsh_core::platform::{Idiom, Os};
@@ -742,5 +743,494 @@ fn switch_during_system_interruption_updates_preview_geometry_on_recovery() -> R
     assert_eq!(attached.len(), 1);
     assert_eq!(attached[0].device_id, "fake-front");
     assert!(attached[0].mirrored);
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct OverlapControlProbeProps {
+    session: Prop<CameraSession>,
+}
+
+#[component]
+fn OverlapControlProbe(props: OverlapControlProbeProps) -> impl IntoElement {
+    let session = props.session.get_untracked();
+    let show_a = signal(true);
+    let show_b = signal(false);
+    let fit_a = signal(CameraViewFit::Cover);
+    let mirror_a = signal(CameraViewMirror::Auto);
+    let fit_b = signal(CameraViewFit::Contain);
+    let mirror_b = signal(CameraViewMirror::On);
+    let geo_a = signal(None::<ViewfinderGeometry>);
+    let geo_b = signal(None::<ViewfinderGeometry>);
+    let count_a = signal(0_u32);
+    let count_b = signal(0_u32);
+    let taps_a = signal(0_u32);
+    let taps_b = signal(0_u32);
+
+    nsh_core::element::desktop::window()
+        .id("main")
+        .content(move || {
+            let session_a = session.clone();
+            let session_b = session.clone();
+            view()
+                .flex_1()
+                .child(text(move || {
+                    format!(
+                        "a:{}:{}|b:{}:{}|taps:{}:{}",
+                        count_a.get(),
+                        geo_a
+                            .get()
+                            .map_or("none".to_owned(), |g| format!("{:?}:{}", g.fit, g.mirrored)),
+                        count_b.get(),
+                        geo_b
+                            .get()
+                            .map_or("none".to_owned(), |g| format!("{:?}:{}", g.fit, g.mirrored)),
+                        taps_a.get(),
+                        taps_b.get(),
+                    )
+                }))
+                .child(when(show_a, move || {
+                    camera_view()
+                        .session(session_a.clone())
+                        .fit(fit_a)
+                        .mirrored(mirror_a)
+                        .w(px(200.0))
+                        .h(px(200.0))
+                        .on_geometry_change(move |geometry: &ViewfinderGeometry| {
+                            geo_a.set(Some(*geometry));
+                            count_a.update(|n| *n += 1);
+                        })
+                        .child(
+                            view()
+                                .test_id("tap-a")
+                                .on_press(move || taps_a.update(|n| *n += 1))
+                                .child(text("TapA")),
+                        )
+                }))
+                .child(when(show_b, move || {
+                    camera_view()
+                        .session(session_b.clone())
+                        .fit(fit_b)
+                        .mirrored(mirror_b)
+                        .w(px(300.0))
+                        .h(px(200.0))
+                        .on_geometry_change(move |geometry: &ViewfinderGeometry| {
+                            geo_b.set(Some(*geometry));
+                            count_b.update(|n| *n += 1);
+                        })
+                        .child(
+                            view()
+                                .test_id("tap-b")
+                                .on_press(move || taps_b.update(|n| *n += 1))
+                                .child(text("TapB")),
+                        )
+                }))
+                .child(
+                    view()
+                        .test_id("toggle-a")
+                        .on_press(move || show_a.update(|v| *v = !*v))
+                        .child(text("ToggleA")),
+                )
+                .child(
+                    view()
+                        .test_id("toggle-b")
+                        .on_press(move || show_b.update(|v| *v = !*v))
+                        .child(text("ToggleB")),
+                )
+                .child(
+                    view()
+                        .test_id("fit-a-contain")
+                        .on_press(move || fit_a.set(CameraViewFit::Contain))
+                        .child(text("FitAContain")),
+                )
+                .child(
+                    view()
+                        .test_id("mirror-a-on")
+                        .on_press(move || mirror_a.set(CameraViewMirror::On))
+                        .child(text("MirrorAOn")),
+                )
+                .child(
+                    view()
+                        .test_id("fit-b-cover")
+                        .on_press(move || fit_b.set(CameraViewFit::Cover))
+                        .child(text("FitBCover")),
+                )
+                .child(
+                    view()
+                        .test_id("mirror-b-off")
+                        .on_press(move || mirror_b.set(CameraViewMirror::Off))
+                        .child(text("MirrorBOff")),
+                )
+        })
+}
+
+fn test_frame() -> Frame<'static> {
+    static Y: [u8; 4] = [128; 4];
+    static U: [u8; 1] = [128; 1];
+    static V: [u8; 1] = [128; 1];
+    Frame::new(
+        2,
+        2,
+        PixelFormat::Yuv420 {
+            y: Plane::new(&Y, 2, 1),
+            u: Plane::new(&U, 1, 1),
+            v: Plane::new(&V, 1, 1),
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn overlapping_views_update_fit_and_mirror_independently_while_detached_views_stay_silent()
+-> Result<(), String> {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let session = CameraSession::new(
+        CameraSessionConfig::new()
+            .with_device_id("fake-back")
+            .with_format(CameraFormat::new(1920, 1080, 15.0, 30.0)),
+    );
+    let frame_count = Arc::new(AtomicUsize::new(0));
+    let frame_counter = frame_count.clone();
+    let _frame_sub = session.on_frame(move |_| {
+        frame_counter.fetch_add(1, Ordering::Relaxed);
+    });
+    {
+        let _guard = fake.enter();
+        block_on_ready(session.start()).map_err(|err| err.to_string())?;
+    }
+    let frame = test_frame();
+
+    let passed = session.clone();
+    let mut app = Headless::start(EngineConfig {
+        context: fake.engine_context(),
+        ..EngineConfig::new(Root::new::<OverlapControlProbe>(move || {
+            OverlapControlProbeProps {
+                session: Prop::from(passed.clone()),
+            }
+        }))
+    })
+    .map_err(|error| error.to_string())?;
+
+    app.wait_for("text:a:1:Cover:false|b:0:none|taps:0:0")?;
+    app.press("id:toggle-b")?;
+    app.wait_for("text:a:1:Cover:false|b:1:Contain:true|taps:0:0")?;
+    assert_eq!(fake.capture_start_count(), 1);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(frame_count.load(Ordering::Relaxed), 1);
+
+    app.press("id:fit-a-contain")?;
+    app.wait_for("text:a:2:Contain:false|b:1:Contain:true|taps:0:0")?;
+    app.press("id:mirror-a-on")?;
+    app.wait_for("text:a:3:Contain:true|b:1:Contain:true|taps:0:0")?;
+    app.press("id:fit-b-cover")?;
+    app.wait_for("text:a:3:Contain:true|b:2:Cover:true|taps:0:0")?;
+    app.press("id:mirror-b-off")?;
+    app.wait_for("text:a:3:Contain:true|b:3:Cover:false|taps:0:0")?;
+    app.press("id:tap-a")?;
+    app.press("id:tap-b")?;
+    app.wait_for("text:a:3:Contain:true|b:3:Cover:false|taps:1:1")?;
+    assert_eq!(fake.capture_start_count(), 1);
+
+    let previews = fake.attached_previews();
+    assert_eq!(previews.len(), 2);
+    assert_eq!(previews[0].fit, CameraViewFit::Contain);
+    assert!(previews[0].mirrored);
+    assert!(!previews[0].active);
+    assert_eq!(previews[1].fit, CameraViewFit::Cover);
+    assert!(!previews[1].mirrored);
+    assert!(previews[1].active);
+
+    app.press("id:toggle-a")?;
+    app.wait_for("text:a:3:Contain:true|b:3:Cover:false|taps:1:1")?;
+    assert_eq!(fake.attached_previews().len(), 1);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(frame_count.load(Ordering::Relaxed), 2);
+
+    fake.set_preview_rotation(Rotation::Clockwise90);
+    app.wait_for("text:a:3:Contain:true|b:4:Cover:false|taps:1:1")?;
+
+    {
+        let _guard = fake.enter();
+        block_on_ready(
+            session.configure(
+                CameraSessionConfig::new()
+                    .with_device_id("fake-back")
+                    .with_format(CameraFormat::new(1280, 720, 15.0, 60.0)),
+            ),
+        )
+        .map_err(|err| err.to_string())?;
+    }
+    app.wait_for("text:a:3:Contain:true|b:5:Cover:false|taps:1:1")?;
+
+    app.press("id:toggle-b")?;
+    assert!(fake.attached_previews().is_empty());
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(fake.capture_start_count(), 1);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(frame_count.load(Ordering::Relaxed), 3);
+
+    fake.set_preview_rotation(Rotation::Clockwise180);
+    assert_eq!(fake.capture_start_count(), 1);
+    app.wait_for("text:a:3:Contain:true|b:5:Cover:false|taps:1:1")?;
+    Ok(())
+}
+
+#[test]
+fn equivalent_snapshot_updates_deduplicate_and_hotplug_facing_change_updates_mirroring()
+-> Result<(), String> {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let session = CameraSession::new(
+        CameraSessionConfig::new()
+            .with_device_id("fake-back")
+            .with_format(CameraFormat::new(1920, 1080, 15.0, 30.0))
+            .with_fps(30.0),
+    );
+    {
+        let _guard = fake.enter();
+        block_on_ready(session.start()).map_err(|err| err.to_string())?;
+    }
+
+    let passed = session.clone();
+    let mut app = Headless::start(EngineConfig {
+        context: fake.engine_context(),
+        ..EngineConfig::new(Root::new::<InteractiveViewProbe>(move || {
+            InteractiveViewProbeProps {
+                session: Prop::from(passed.clone()),
+            }
+        }))
+    })
+    .map_err(|error| error.to_string())?;
+
+    app.wait_for(
+        "text:geo:400x300|1920x1080|Upright|Cover|false|-66.67,0.00,533.33,300.00;count:1;taps:0",
+    )?;
+    assert_eq!(fake.capture_start_count(), 1);
+
+    fake.set_preview_rotation(Rotation::Upright);
+    {
+        let _guard = fake.enter();
+        block_on_ready(
+            session.configure(
+                CameraSessionConfig::new()
+                    .with_device_id("fake-back")
+                    .with_format(CameraFormat::new(1920, 1080, 15.0, 30.0))
+                    .with_fps(24.0),
+            ),
+        )
+        .map_err(|err| err.to_string())?;
+    }
+    let mut renamed = fake
+        .devices()
+        .into_iter()
+        .find(|device| device.id == "fake-back")
+        .unwrap();
+    renamed.label = "Renamed Rear Camera".to_owned();
+    renamed.max_zoom = 8.0;
+    fake.plug_device(renamed.clone());
+
+    fake.set_preview_rotation(Rotation::Clockwise90);
+    app.wait_for(
+        "text:geo:400x300|1920x1080|Clockwise90|Cover|false|0.00,-205.56,400.00,711.11;count:2;taps:0",
+    )?;
+
+    renamed.facing = CameraFacing::Front;
+    fake.plug_device(renamed);
+    app.wait_for(
+        "text:geo:400x300|1920x1080|Clockwise90|Cover|true|0.00,-205.56,400.00,711.11;count:3;taps:0",
+    )?;
+    assert_eq!(fake.capture_start_count(), 1);
+    assert!(fake.attached_previews()[0].mirrored);
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct RebindProbeProps {
+    first: Prop<CameraSession>,
+    second: Prop<CameraSession>,
+}
+
+#[component]
+fn RebindProbe(props: RebindProbeProps) -> impl IntoElement {
+    let first = props.first.get_untracked();
+    let second = props.second.get_untracked();
+    let use_second = signal(false);
+    let last_geo = signal(None::<ViewfinderGeometry>);
+    let geo_count = signal(0_u32);
+    let overlay_taps = signal(0_u32);
+
+    nsh_core::element::desktop::window()
+        .id("main")
+        .content(move || {
+            let first = first.clone();
+            let second = second.clone();
+            view()
+                .flex_1()
+                .child(text(move || {
+                    format!(
+                        "rebind:{};count:{};taps:{}",
+                        format_geometry(last_geo.get()),
+                        geo_count.get(),
+                        overlay_taps.get(),
+                    )
+                }))
+                .child(
+                    camera_view()
+                        .session(move || {
+                            if use_second.get() {
+                                second.clone()
+                            } else {
+                                first.clone()
+                            }
+                        })
+                        .w(px(320.0))
+                        .h(px(240.0))
+                        .on_geometry_change(move |geometry: &ViewfinderGeometry| {
+                            last_geo.set(Some(*geometry));
+                            geo_count.update(|count| *count += 1);
+                        })
+                        .child(
+                            view()
+                                .test_id("overlay-btn")
+                                .on_press(move || overlay_taps.update(|n| *n += 1))
+                                .child(text("Overlay")),
+                        ),
+                )
+                .child(
+                    view()
+                        .test_id("swap-btn")
+                        .on_press(move || use_second.update(|v| *v = !*v))
+                        .child(text("Swap")),
+                )
+        })
+}
+
+#[test]
+fn rebinding_camera_view_stops_updates_from_old_session_and_keeps_overlay_interactive()
+-> Result<(), String> {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let back = CameraSession::new(
+        CameraSessionConfig::new()
+            .with_device_id("fake-back")
+            .with_format(CameraFormat::new(1920, 1080, 15.0, 30.0)),
+    );
+    let front = CameraSession::new(
+        CameraSessionConfig::new()
+            .with_device_id("fake-front")
+            .with_format(CameraFormat::new(1280, 720, 15.0, 30.0)),
+    );
+    {
+        let _guard = fake.enter();
+        block_on_ready(back.start()).map_err(|err| err.to_string())?;
+        block_on_ready(front.start()).map_err(|err| err.to_string())?;
+    }
+
+    let pass_first = back.clone();
+    let pass_second = front.clone();
+    let mut app = Headless::start(EngineConfig {
+        context: fake.engine_context(),
+        ..EngineConfig::new(Root::new::<RebindProbe>(move || RebindProbeProps {
+            first: Prop::from(pass_first.clone()),
+            second: Prop::from(pass_second.clone()),
+        }))
+    })
+    .map_err(|error| error.to_string())?;
+
+    app.wait_for(
+        "text:rebind:320x240|1920x1080|Upright|Cover|false|-53.33,0.00,426.67,240.00;count:1;taps:0",
+    )?;
+    app.press("id:overlay-btn")?;
+    app.wait_for(
+        "text:rebind:320x240|1920x1080|Upright|Cover|false|-53.33,0.00,426.67,240.00;count:1;taps:1",
+    )?;
+
+    app.press("id:swap-btn")?;
+    app.wait_for(
+        "text:rebind:320x240|1280x720|Upright|Cover|true|-53.33,0.00,426.67,240.00;count:2;taps:1",
+    )?;
+
+    {
+        let _guard = fake.enter();
+        block_on_ready(
+            back.configure(
+                CameraSessionConfig::new()
+                    .with_device_id("fake-back")
+                    .with_format(CameraFormat::new(1280, 720, 15.0, 60.0)),
+            ),
+        )
+        .map_err(|err| err.to_string())?;
+        block_on_ready(back.stop()).map_err(|err| err.to_string())?;
+    }
+
+    fake.set_preview_rotation(Rotation::Clockwise90);
+    app.wait_for(
+        "text:rebind:320x240|1280x720|Clockwise90|Cover|true|0.00,-164.44,320.00,568.89;count:3;taps:1",
+    )?;
+    app.press("id:overlay-btn")?;
+    app.wait_for(
+        "text:rebind:320x240|1280x720|Clockwise90|Cover|true|0.00,-164.44,320.00,568.89;count:3;taps:2",
+    )?;
+    assert_eq!(fake.attached_previews().len(), 1);
+    assert_eq!(fake.attached_previews()[0].device_id, "fake-front");
+    Ok(())
+}
+
+#[test]
+fn interruption_recovery_and_session_close_respect_mounted_and_detached_views() -> Result<(), String>
+{
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let session = CameraSession::new(
+        CameraSessionConfig::new()
+            .with_device_id("fake-back")
+            .with_format(CameraFormat::new(1920, 1080, 15.0, 30.0)),
+    );
+    {
+        let _guard = fake.enter();
+        block_on_ready(session.start()).map_err(|err| err.to_string())?;
+    }
+
+    let passed = session.clone();
+    let mut app = Headless::start(EngineConfig {
+        context: fake.engine_context(),
+        ..EngineConfig::new(Root::new::<OverlapControlProbe>(move || {
+            OverlapControlProbeProps {
+                session: Prop::from(passed.clone()),
+            }
+        }))
+    })
+    .map_err(|error| error.to_string())?;
+
+    app.wait_for("text:a:1:Cover:false|b:0:none|taps:0:0")?;
+    app.press("id:toggle-b")?;
+    app.wait_for("text:a:1:Cover:false|b:1:Contain:true|taps:0:0")?;
+
+    fake.inject_interruption(InterruptionReason::System);
+    app.press("id:toggle-a")?;
+    {
+        let _guard = fake.enter();
+        block_on_ready(session.switch_device("fake-front")).map_err(|err| err.to_string())?;
+    }
+    fake.end_interruption(InterruptionReason::System);
+
+    app.wait_for("text:a:1:Cover:false|b:2:Contain:true|taps:0:0")?;
+    let attached = fake.attached_previews();
+    assert_eq!(attached.len(), 1);
+    assert_eq!(attached[0].device_id, "fake-front");
+    assert!(attached[0].active);
+
+    app.press("id:tap-b")?;
+    app.wait_for("text:a:1:Cover:false|b:2:Contain:true|taps:0:1")?;
+
+    {
+        let _guard = fake.enter();
+        block_on_ready(session.close());
+    }
+    assert_eq!(session.state(), CameraSessionState::Closed);
+    app.press("id:tap-b")?;
+    app.wait_for("text:a:1:Cover:false|b:2:Contain:true|taps:0:2")?;
+    assert!(fake.attached_previews().is_empty());
     Ok(())
 }
