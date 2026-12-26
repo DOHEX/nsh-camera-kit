@@ -1,4 +1,12 @@
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
+
+static REGISTERED_FAKE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_registered_fake() -> MutexGuard<'static, ()> {
+    REGISTERED_FAKE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 use nsh_camera_kit::{
     Authorization, Camera, CameraDevice, CameraFacing, CameraFormat, CameraSession,
@@ -89,6 +97,7 @@ fn RegisteredFakeProbe() -> impl IntoElement {
 
 #[test]
 fn registered_nsh_fake_drives_camera_through_headless_call_fake() -> Result<(), String> {
+    let _serial = lock_registered_fake();
     assert_eq!(FAKE_NAME, "nsh-camera-kit/camera");
 
     let mut app = Headless::start(EngineConfig {
@@ -251,6 +260,7 @@ fn RegisteredFakeSessionProbe() -> impl IntoElement {
 #[test]
 fn registered_nsh_fake_supports_session_errors_deferral_interruptions_and_inspection()
 -> Result<(), String> {
+    let _serial = lock_registered_fake();
     let mut app = Headless::start(EngineConfig {
         ui_sets: vec![nsh_camera_kit::registry()],
         ..EngineConfig::new(Root::of::<RegisteredFakeSessionProbe>())
@@ -398,6 +408,8 @@ fn json(text: &str) -> JsonValue {
 #[test]
 fn registered_nsh_fake_push_frame_lends_json_frames_to_rust_frame_consumers() -> Result<(), String>
 {
+    let _serial = lock_registered_fake();
+    PUSHED_FRAMES.lock().unwrap().clear();
     let mut app = Headless::start(EngineConfig {
         ui_sets: vec![nsh_camera_kit::registry()],
         ..EngineConfig::new(Root::of::<RegisteredFakeFrameProbe>())
