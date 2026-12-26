@@ -12,7 +12,13 @@ pub(crate) struct EventChannel<T> {
 struct EventChannelState<T> {
     queue: VecDeque<T>,
     closed: bool,
-    waker: Option<Waker>,
+    wakers: Vec<Waker>,
+}
+
+fn register_waker(wakers: &mut Vec<Waker>, waker: &Waker) {
+    if !wakers.iter().any(|existing| existing.will_wake(waker)) {
+        wakers.push(waker.clone());
+    }
 }
 
 impl<T> EventChannel<T> {
@@ -21,14 +27,14 @@ impl<T> EventChannel<T> {
             state: Mutex::new(EventChannelState {
                 queue: VecDeque::new(),
                 closed: false,
-                waker: None,
+                wakers: Vec::new(),
             }),
             notified: Condvar::new(),
         }
     }
 
     pub(crate) fn push(&self, item: T) {
-        let waker = {
+        let wakers = {
             let mut state = self
                 .state
                 .lock()
@@ -38,15 +44,15 @@ impl<T> EventChannel<T> {
             }
             state.queue.push_back(item);
             self.notified.notify_one();
-            state.waker.take()
+            std::mem::take(&mut state.wakers)
         };
-        if let Some(waker) = waker {
+        for waker in wakers {
             waker.wake();
         }
     }
 
     pub(crate) fn close(&self) {
-        let waker = {
+        let wakers = {
             let mut state = self
                 .state
                 .lock()
@@ -54,9 +60,9 @@ impl<T> EventChannel<T> {
             state.closed = true;
             state.queue.clear();
             self.notified.notify_all();
-            state.waker.take()
+            std::mem::take(&mut state.wakers)
         };
-        if let Some(waker) = waker {
+        for waker in wakers {
             waker.wake();
         }
     }
@@ -141,7 +147,7 @@ impl<T> EventChannel<T> {
             if let Some(item) = state.queue.pop_front() {
                 return Poll::Ready(Some(item));
             }
-            state.waker = Some(cx.waker().clone());
+            register_waker(&mut state.wakers, cx.waker());
             Poll::Pending
         })
         .await

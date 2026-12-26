@@ -3,14 +3,11 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
-use super::{
-    CameraSessionEvent, CameraSessionState, CameraStateEvent, SessionData, SessionInner,
-    SessionObserver, emit_to, superseded_error,
-};
+use super::events::{EventDispatcher, SessionEvents};
+use super::{CameraSessionState, CameraStateEvent, SessionData, SessionInner, superseded_error};
 use crate::backend::{BackendFuture, CaptureHandle};
 use crate::channel::OneShot;
 use crate::error::CameraError;
-use crate::types::CameraErrorEvent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HardwarePauseState {
@@ -266,7 +263,7 @@ enum ReadyAction {
         error_event: Option<CameraError>,
         pending: PendingPause,
         result: Result<(), CameraError>,
-        observers: Vec<SessionObserver>,
+        events: EventDispatcher,
     },
 }
 
@@ -360,6 +357,7 @@ impl SessionData {
         capture_epoch: u64,
         target: bool,
         result: Result<(), CameraError>,
+        events: &SessionEvents,
     ) -> ReadyAction {
         let Some(desired) = self
             .pending_pause_for_epoch_mut(capture_epoch)
@@ -378,7 +376,7 @@ impl SessionData {
                         error_event: None,
                         pending,
                         result: Ok(()),
-                        observers: self.snapshot_observers(),
+                        events: events.snapshot(),
                     }
                 } else {
                     let pending = self
@@ -398,7 +396,7 @@ impl SessionData {
                             error_event: None,
                             pending,
                             result: Ok(()),
-                            observers: self.snapshot_observers(),
+                            events: events.snapshot(),
                         }
                     } else {
                         let pending = self
@@ -418,7 +416,7 @@ impl SessionData {
                         error_event: Some(error.clone()),
                         pending,
                         result: Err(error),
-                        observers: self.snapshot_observers(),
+                        events: events.snapshot(),
                     }
                 }
             }
@@ -496,7 +494,12 @@ impl Future for PauseFuture<'_> {
                     let action = {
                         let mut data = self.inner.lock_data();
                         poll_guard.armed = false;
-                        data.finish_pause_poll(self.capture_epoch, target, result)
+                        data.finish_pause_poll(
+                            self.capture_epoch,
+                            target,
+                            result,
+                            &self.inner.events,
+                        )
                     };
                     match action {
                         ReadyAction::Stale => {
@@ -518,16 +521,13 @@ impl Future for PauseFuture<'_> {
                             error_event,
                             pending,
                             result,
-                            observers,
+                            events,
                         } => {
                             if let Some(state_event) = transition {
-                                emit_to(&observers, CameraSessionEvent::State(state_event));
+                                events.emit_state(state_event);
                             }
                             if let Some(error) = error_event {
-                                emit_to(
-                                    &observers,
-                                    CameraSessionEvent::Error(CameraErrorEvent::from_error(&error)),
-                                );
+                                events.emit_error(&error);
                             }
                             pending.settle_all(result.clone());
                             return Poll::Ready(self.slot.try_take().unwrap_or(result));

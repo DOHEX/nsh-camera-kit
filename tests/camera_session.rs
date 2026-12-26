@@ -12,6 +12,7 @@ use nsh_camera_kit::{
     ExposureBiasRange, ExposureMode, FakeCamera, FocusMode, Frame, InterruptionReason, Lens,
     NormalizedPoint, PixelFormat, Plane, Resolution, StabilizationMode, TorchMode,
 };
+use nsh_camera_kit::{CameraSessionEvent, CameraSubscription};
 use nsh_core::platform::{Idiom, Lifecycle, Os};
 use nsh_core::prelude::*;
 use nsh_engine::{EngineConfig, Environment, Points, Root, Size};
@@ -3221,6 +3222,325 @@ fn controls_event_counts_and_snapshots_across_pause_resume_configure_switch_hotp
 
     block_on_ready(session.stop()).unwrap();
     assert_eq!(controls.borrow().len(), 13);
+
+    block_on_ready(session.close());
+}
+
+#[test]
+fn reentrant_direct_callbacks_read_snapshots_and_unsubscribe_without_deadlock() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let all_tags = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let state_log = Rc::new(RefCell::new(
+        Vec::<(CameraSessionState, CameraSessionState)>::new(),
+    ));
+    let interrupted_log = Rc::new(RefCell::new(Vec::<(bool, InterruptionReason)>::new()));
+    let error_log = Rc::new(RefCell::new(Vec::<CameraErrorKind>::new()));
+
+    let _all_sub = session.on_event({
+        let all_tags = all_tags.clone();
+        move |event| {
+            let tag = match event {
+                CameraSessionEvent::State(_) => "state",
+                CameraSessionEvent::Interrupted(_) => "interrupted",
+                CameraSessionEvent::Controls(_) => "controls",
+                CameraSessionEvent::Error(_) => "error",
+                other => panic!("unexpected session event: {other:?}"),
+            };
+            all_tags.borrow_mut().push(tag);
+        }
+    });
+    let _state_sub = session.on_state({
+        let state_log = state_log.clone();
+        move |ev| state_log.borrow_mut().push((ev.previous, ev.state))
+    });
+    let _int_sub = session.on_interrupted({
+        let interrupted_log = interrupted_log.clone();
+        move |ev| {
+            interrupted_log
+                .borrow_mut()
+                .push((ev.interrupted, ev.reason))
+        }
+    });
+    let _err_sub = session.on_error({
+        let error_log = error_log.clone();
+        move |ev| error_log.borrow_mut().push(ev.kind)
+    });
+
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(block_on_ready(session.set_zoom(2.0)).unwrap(), 2.0);
+
+    let self_sub: Rc<RefCell<Option<CameraSubscription>>> = Rc::new(RefCell::new(None));
+    let sibling_sub: Rc<RefCell<Option<CameraSubscription>>> = Rc::new(RefCell::new(None));
+    let captured_snapshot = Rc::new(RefCell::new(None));
+    let self_hits = Rc::new(RefCell::new(0usize));
+    let sibling_hits = Rc::new(RefCell::new(0usize));
+
+    *self_sub.borrow_mut() = Some(session.on_state({
+        let session = session.clone();
+        let self_sub = self_sub.clone();
+        let sibling_sub = sibling_sub.clone();
+        let captured_snapshot = captured_snapshot.clone();
+        let self_hits = self_hits.clone();
+        move |ev| {
+            *self_hits.borrow_mut() += 1;
+            *captured_snapshot.borrow_mut() = Some((
+                ev.state,
+                session.state(),
+                session.device().map(|d| d.id),
+                session.format().map(|f| (f.width, f.height)),
+                session.zoom(),
+                session.torch(),
+            ));
+            drop(self_sub.borrow_mut().take());
+            drop(sibling_sub.borrow_mut().take());
+        }
+    }));
+    *sibling_sub.borrow_mut() = Some(session.on_state({
+        let sibling_hits = sibling_hits.clone();
+        move |_| *sibling_hits.borrow_mut() += 1
+    }));
+
+    fake.inject_interruption(InterruptionReason::System);
+    assert_eq!(*self_hits.borrow(), 1);
+    assert_eq!(*sibling_hits.borrow(), 0);
+    assert_eq!(
+        *captured_snapshot.borrow(),
+        Some((
+            CameraSessionState::Interrupted,
+            CameraSessionState::Interrupted,
+            Some("fake-back".to_owned()),
+            Some((1920, 1080)),
+            2.0,
+            TorchMode::Off,
+        ))
+    );
+
+    fake.end_interruption(InterruptionReason::System);
+    assert!(fake.unplug_device("fake-back"));
+    assert_eq!(*self_hits.borrow(), 1);
+    assert_eq!(*sibling_hits.borrow(), 0);
+    assert_eq!(
+        *all_tags.borrow(),
+        vec![
+            "state",
+            "state",
+            "controls",
+            "state",
+            "interrupted",
+            "state",
+            "interrupted",
+            "state",
+            "controls",
+            "error",
+        ]
+    );
+    assert_eq!(
+        *interrupted_log.borrow(),
+        vec![
+            (true, InterruptionReason::System),
+            (false, InterruptionReason::System),
+        ]
+    );
+    assert_eq!(*error_log.borrow(), vec![CameraErrorKind::DeviceNotFound]);
+    assert_eq!(state_log.borrow().len(), 5);
+
+    block_on_ready(session.close());
+}
+
+#[test]
+fn engine_thread_callbacks_filter_read_snapshots_and_unsubscribe_reentrantly() -> Result<(), String>
+{
+    #[component]
+    fn EngineEventsProbe() -> impl IntoElement {
+        let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+        let all_log = signal(SharedString::from(""));
+        let controls_hits = signal(0usize);
+        let sibling_hits = signal(0usize);
+        let callback_snap = signal(SharedString::from("none"));
+        let self_sub: Rc<RefCell<Option<CameraSubscription>>> = Rc::new(RefCell::new(None));
+        let sibling_sub: Rc<RefCell<Option<CameraSubscription>>> = Rc::new(RefCell::new(None));
+
+        let _all_sub = stored(Some(session.on_event(move |event| {
+            let tag = match event {
+                CameraSessionEvent::State(ev) => format!("s:{:?}->{:?}", ev.previous, ev.state),
+                CameraSessionEvent::Interrupted(ev) => {
+                    format!("i:{}:{:?}", ev.interrupted, ev.reason)
+                }
+                CameraSessionEvent::Controls(ev) => format!("c:{}", ev.zoom),
+                CameraSessionEvent::Error(ev) => format!("e:{:?}", ev.kind),
+                other => panic!("unexpected session event: {other:?}"),
+            };
+            all_log.update(|log| {
+                if log.is_empty() {
+                    *log = SharedString::from(tag);
+                } else {
+                    *log = SharedString::from(format!("{log},{tag}"));
+                }
+            });
+        })));
+
+        *self_sub.borrow_mut() = Some(session.on_controls({
+            let session = session.clone();
+            let self_sub = self_sub.clone();
+            let sibling_sub = sibling_sub.clone();
+            move |ev| {
+                controls_hits.update(|n| *n += 1);
+                if ev.zoom == 3.0 {
+                    callback_snap.set(SharedString::from(format!(
+                        "{:?}:{}",
+                        session.state(),
+                        session.zoom()
+                    )));
+                    drop(self_sub.borrow_mut().take());
+                    drop(sibling_sub.borrow_mut().take());
+                }
+            }
+        }));
+        *sibling_sub.borrow_mut() = Some(session.on_controls(move |_| {
+            sibling_hits.update(|n| *n += 1);
+        }));
+
+        let _keep_self = stored(self_sub);
+        let _keep_sibling = stored(sibling_sub);
+        let start_session = session.clone();
+        let zoom3_session = session.clone();
+        let zoom5_session = session.clone();
+        let _keep_session = stored(session);
+
+        nsh_core::element::desktop::window()
+            .id("main")
+            .content(move || {
+                let start_session = start_session.clone();
+                let zoom3_session = zoom3_session.clone();
+                let zoom5_session = zoom5_session.clone();
+                view()
+                    .flex_1()
+                    .child(text(move || format!("all:{}", all_log.get())))
+                    .child(text(move || {
+                        format!(
+                            "hits:{};sib:{};snap:{}",
+                            controls_hits.get(),
+                            sibling_hits.get(),
+                            callback_snap.get()
+                        )
+                    }))
+                    .child(
+                        view()
+                            .test_id("start")
+                            .on_press(move || {
+                                let session = start_session.clone();
+                                spawn(async move {
+                                    let _ = session.start().await;
+                                });
+                            })
+                            .child(text("Start")),
+                    )
+                    .child(
+                        view()
+                            .test_id("zoom3")
+                            .on_press(move || {
+                                let session = zoom3_session.clone();
+                                spawn(async move {
+                                    let _ = session.set_zoom(3.0).await;
+                                });
+                            })
+                            .child(text("Zoom3")),
+                    )
+                    .child(
+                        view()
+                            .test_id("zoom5")
+                            .on_press(move || {
+                                let session = zoom5_session.clone();
+                                spawn(async move {
+                                    let _ = session.set_zoom(5.0).await;
+                                });
+                            })
+                            .child(text("Zoom5")),
+                    )
+            })
+    }
+
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let mut app = Headless::start(EngineConfig {
+        environment: Environment {
+            os: Os::Linux,
+            idiom: Idiom::Desktop,
+            window: Size::new(Points(800.0), Points(600.0)),
+            ..Environment::default()
+        },
+        context: fake.engine_context(),
+        ..EngineConfig::new(Root::of::<EngineEventsProbe>())
+    })
+    .map_err(|error| error.to_string())?;
+
+    app.wait_for("text:hits:0;sib:0;snap:none")?;
+    app.press("id:start")?;
+    app.wait_for("text:all:s:Idle->Starting,s:Starting->Running")?;
+
+    app.press("id:zoom3")?;
+    app.wait_for("text:hits:1;sib:0;snap:Running:3")?;
+
+    app.press("id:zoom5")?;
+    app.wait_for("text:all:s:Idle->Starting,s:Starting->Running,c:3,c:5")?;
+    app.wait_for("text:hits:1;sib:0;snap:Running:3")?;
+
+    fake.inject_interruption(InterruptionReason::System);
+    app.wait_for(
+        "text:all:s:Idle->Starting,s:Starting->Running,c:3,c:5,s:Running->Interrupted,i:true:System",
+    )?;
+    fake.end_interruption(InterruptionReason::System);
+    assert!(fake.unplug_device("fake-back"));
+    app.wait_for(
+        "text:all:s:Idle->Starting,s:Starting->Running,c:3,c:5,s:Running->Interrupted,i:true:System,s:Interrupted->Running,i:false:System,s:Running->Idle,c:1,e:DeviceNotFound",
+    )?;
+    app.wait_for("text:hits:1;sib:0;snap:Running:3")?;
+
+    Ok(())
+}
+
+#[test]
+fn borrowed_frame_delivery_stays_separate_from_session_events() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let event_count = Rc::new(RefCell::new(0usize));
+    let event_sub = session.on_event({
+        let event_count = event_count.clone();
+        move |_| *event_count.borrow_mut() += 1
+    });
+    let frame_count = Arc::new(AtomicUsize::new(0));
+    let _frame_sub = session.on_frame({
+        let frame_count = frame_count.clone();
+        move |_| {
+            frame_count.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    block_on_ready(session.start()).unwrap();
+    let events_after_start = *event_count.borrow();
+    let pixels = [7u8; 16];
+    let frame = tiny_bgra_frame(&pixels);
+
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(frame_count.load(Ordering::Relaxed), 3);
+    assert_eq!(*event_count.borrow(), events_after_start);
+
+    drop(event_sub);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(frame_count.load(Ordering::Relaxed), 5);
 
     block_on_ready(session.close());
 }

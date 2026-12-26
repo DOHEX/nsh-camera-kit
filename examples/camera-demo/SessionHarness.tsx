@@ -64,6 +64,9 @@ function SessionHarness() {
   const interruptedTrail = signal<string>("none");
   const controlsTrail = signal<string>("none");
   const controlsCount = signal<number>(0);
+  const orderedTrail = signal<string>("none");
+  const reentrantResult = signal<string>("none");
+  const disposeEventsResult = signal<string>("none");
   const lastAction = signal<string>("ready");
 
   const append = (sig: typeof stateTrail, entry: string) => {
@@ -72,14 +75,17 @@ function SessionHarness() {
 
   let stopState: (() => void) | null = primary.on("state", (ev: CameraStateEvent) => {
     append(stateTrail, `${ev.previous}->${ev.state}`);
+    append(orderedTrail, `s:${ev.previous}->${ev.state}`);
     snapshot.set(formatSnapshot(primary));
   });
   primary.on("error", (ev: CameraErrorEvent) => {
     append(errorTrail, `${ev.code}:${ev.kind}`);
+    append(orderedTrail, `e:${ev.code}:${ev.kind}`);
     snapshot.set(formatSnapshot(primary));
   });
   primary.on("interrupted", (ev: CameraInterruptedEvent) => {
     append(interruptedTrail, `${ev.interrupted}:${ev.reason}`);
+    append(orderedTrail, `i:${ev.interrupted}:${ev.reason}`);
     snapshot.set(formatSnapshot(primary));
   });
   primary.on("controls", (ev: CameraControlsEvent) => {
@@ -88,6 +94,7 @@ function SessionHarness() {
       controlsTrail,
       `z=${ev.zoom}/t=${ev.torch}:${ev.torchLevel}/ev=${ev.exposureBias}/f=${ev.focusMode}/e=${ev.exposureMode}/s=${ev.stabilization}`,
     );
+    append(orderedTrail, `c:z=${ev.zoom}`);
     snapshot.set(formatSnapshot(primary));
   });
   desktopKeepAlive.on("state", (ev: CameraStateEvent) => {
@@ -173,6 +180,77 @@ function SessionHarness() {
     });
   };
 
+  const testReentrantUnsubscribe = () => {
+    void (async () => {
+      const local = new CameraSession({ deviceId: "fake-front" });
+      let selfHits = 0;
+      let siblingHits = 0;
+      let seen = "none";
+      let stopSelf: (() => void) | null = null;
+      let stopSibling: (() => void) | null = null;
+      let resolveFirst: (() => void) | null = null;
+      const firstSeen = new Promise<void>((resolve) => {
+        resolveFirst = resolve;
+      });
+      stopSelf = local.on("controls", (ev: CameraControlsEvent) => {
+        selfHits += 1;
+        seen = `${ev.zoom}@${local.state}:${local.zoom}`;
+        stopSelf?.();
+        stopSelf = null;
+        stopSibling?.();
+        stopSibling = null;
+        resolveFirst?.();
+      });
+      stopSibling = local.on("controls", () => {
+        siblingHits += 1;
+      });
+      await local.start();
+      await local.setZoom(1.5);
+      await firstSeen;
+      await local.setZoom(2.0);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      await local.close();
+      reentrantResult.set(`self=${selfHits}|sib=${siblingHits}|seen=${seen}`);
+    })().catch((err: unknown) => {
+      reentrantResult.set(`err:${describeError(err)}`);
+    });
+  };
+
+  const testDisposeSuppressesEvents = () => {
+    void (async () => {
+      const first = new CameraSession({ deviceId: "fake-front" });
+      await first.start();
+      let firstAfter = 0;
+      const stopFirstState = first.on("state", () => {
+        firstAfter += 1;
+      });
+      const stopFirstControls = first.on("controls", () => {
+        firstAfter += 1;
+      });
+      first.dispose();
+      stopFirstState();
+      stopFirstControls();
+
+      const second = new CameraSession({ deviceId: "fake-front" });
+      await second.start();
+      let secondAfter = 0;
+      const stopSecondState = second.on("state", () => {
+        secondAfter += 1;
+      });
+      const stopSecondControls = second.on("controls", () => {
+        secondAfter += 1;
+      });
+      second[Symbol.dispose]();
+      stopSecondState();
+      stopSecondControls();
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      disposeEventsResult.set(`first=${firstAfter}|second=${secondAfter}`);
+    })().catch((err: unknown) => {
+      disposeEventsResult.set(`err:${describeError(err)}`);
+    });
+  };
+
   return (
     <View class="flex-1 gap-2 bg-background p-4">
       <Text testID="snapshot" class="text-xs text-foreground">
@@ -195,6 +273,15 @@ function SessionHarness() {
       </Text>
       <Text testID="controls-count" class="text-xs text-foreground">
         {`controls-count:${controlsCount()}`}
+      </Text>
+      <Text testID="ordered" class="text-xs text-foreground">
+        {`ordered:${orderedTrail()}`}
+      </Text>
+      <Text testID="reentrant" class="text-xs text-foreground">
+        {`reentrant:${reentrantResult()}`}
+      </Text>
+      <Text testID="dispose-events" class="text-xs text-foreground">
+        {`dispose-events:${disposeEventsResult()}`}
       </Text>
       <Text testID="action" class="text-xs text-foreground">
         {`action:${lastAction()}`}
@@ -285,6 +372,12 @@ function SessionHarness() {
         </Button>
         <Button testID="dispose-btn" onPress={testDisposeAndSymbolDispose}>
           <Text>Test Dispose</Text>
+        </Button>
+        <Button testID="test-reentrant-btn" onPress={testReentrantUnsubscribe}>
+          <Text>Test Reentrant</Text>
+        </Button>
+        <Button testID="test-dispose-events-btn" onPress={testDisposeSuppressesEvents}>
+          <Text>Test Dispose Events</Text>
         </Button>
         <Button testID="zoom-high-btn" onPress={() => runValueAction("zoom-high", () => primary.setZoom(15))}>
           <Text>Zoom High</Text>

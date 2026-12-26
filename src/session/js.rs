@@ -1,7 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak as RcWeak};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 use nsh_core::element::{
     Arg, CallCx, Callback, Class, Instance, JsError, JsHost, JsIn, JsOwned, JsValue, Local,
@@ -9,8 +8,8 @@ use nsh_core::element::{
 };
 use nsh_core::prelude::spawn;
 
+use super::events::{EngineSubscriptionHandle, EventFilter};
 use super::{CameraSession as RustCameraSession, SessionInner};
-use crate::channel::EventChannel;
 use crate::format::CameraSessionConfig;
 use crate::types::{
     CameraControlsEvent, CameraDevice, CameraErrorEvent, CameraFormat, CameraInterruptedEvent,
@@ -18,7 +17,12 @@ use crate::types::{
     NormalizedPoint, StabilizationMode, TorchMode,
 };
 
-type CancelFn = Rc<dyn Fn()>;
+struct JsSubscriptionEntry {
+    id: u64,
+    local_id: u64,
+    locals: RcWeak<JsCameraSessions>,
+    handle: Arc<EngineSubscriptionHandle>,
+}
 
 impl JsValue for RustCameraSession {
     fn ts_type(types: &mut TsTypes) -> String {
@@ -45,14 +49,14 @@ impl JsValue for RustCameraSession {
 struct JsCameraSessions {
     next_id: Cell<u64>,
     sessions: RefCell<Vec<(u64, Weak<SessionInner>)>>,
-    subscriptions: RefCell<Vec<(u64, CancelFn)>>,
+    subscriptions: RefCell<Vec<(u64, Arc<EngineSubscriptionHandle>)>>,
 }
 
 impl Local for JsCameraSessions {
     fn close(&self) {
         let subscriptions = std::mem::take(&mut *self.subscriptions.borrow_mut());
-        for (_, cancel) in subscriptions {
-            cancel();
+        for (_, handle) in subscriptions {
+            handle.cancel();
         }
         let sessions = std::mem::take(&mut *self.sessions.borrow_mut());
         for (_, weak) in sessions {
@@ -100,6 +104,17 @@ pub enum SessionEventKind {
     Controls,
 }
 
+impl From<SessionEventKind> for EventFilter {
+    fn from(kind: SessionEventKind) -> Self {
+        match kind {
+            SessionEventKind::State => Self::State,
+            SessionEventKind::Error => Self::Error,
+            SessionEventKind::Interrupted => Self::Interrupted,
+            SessionEventKind::Controls => Self::Controls,
+        }
+    }
+}
+
 impl JsValue for CameraSessionEvent {
     fn ts_type(types: &mut TsTypes) -> String {
         format!(
@@ -136,7 +151,7 @@ pub struct CameraSession {
     owns_close_on_drop: bool,
     local_id: Option<(u64, RcWeak<JsCameraSessions>)>,
     next_sub_id: Cell<u64>,
-    subscriptions: Rc<RefCell<Vec<(u64, CancelFn)>>>,
+    subscriptions: Rc<RefCell<Vec<JsSubscriptionEntry>>>,
 }
 
 impl CameraSession {
@@ -165,8 +180,14 @@ impl CameraSession {
 impl Drop for CameraSession {
     fn drop(&mut self) {
         let active = std::mem::take(&mut *self.subscriptions.borrow_mut());
-        for (_, cancel) in active {
-            cancel();
+        for entry in active {
+            entry.handle.cancel();
+            if let Some(locals) = entry.locals.upgrade() {
+                locals
+                    .subscriptions
+                    .borrow_mut()
+                    .retain(|(entry_id, _)| *entry_id != entry.local_id);
+            }
         }
         if let Some((id, locals)) = self.local_id.take()
             && let Some(locals) = locals.upgrade()
@@ -389,82 +410,40 @@ impl CameraSession {
         sys: System,
         cx: CallCx<'_>,
     ) -> Stop {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let channel = Arc::new(EventChannel::new());
-        let observer_channel = channel.clone();
-        let unregister = self.session.register_observer(Arc::new(move |ev| {
-            let matches = matches!(
-                (event, &ev),
-                (SessionEventKind::State, CameraSessionEvent::State(_))
-                    | (SessionEventKind::Error, CameraSessionEvent::Error(_))
-                    | (
-                        SessionEventKind::Interrupted,
-                        CameraSessionEvent::Interrupted(_)
-                    )
-                    | (SessionEventKind::Controls, CameraSessionEvent::Controls(_))
-            );
-            if matches {
-                observer_channel.push(ev);
-            }
-        }));
-        let unregister = Arc::new(Mutex::new(Some(unregister)));
-
-        let cancel_core: CancelFn = Rc::new({
-            let cancelled = cancelled.clone();
-            let channel = channel.clone();
-            let unregister = unregister.clone();
-            move || {
-                cancelled.store(true, Ordering::Release);
-                channel.close();
-                if let Some(cancel) = unregister
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take()
-                {
-                    cancel();
-                }
-            }
-        });
+        let (handle, pump) = self
+            .session
+            .subscribe_engine_events(EventFilter::from(event));
 
         let sub_id = self.next_sub_id.get();
         self.next_sub_id.set(sub_id.wrapping_add(1));
-        self.subscriptions
-            .borrow_mut()
-            .push((sub_id, cancel_core.clone()));
 
         let locals = sys.locals.get::<JsCameraSessions>();
         let local_sub_id = locals.next_id.get();
         locals.next_id.set(local_sub_id.wrapping_add(1));
+
+        self.subscriptions.borrow_mut().push(JsSubscriptionEntry {
+            id: sub_id,
+            local_id: local_sub_id,
+            locals: Rc::downgrade(&locals),
+            handle: handle.clone(),
+        });
         locals
             .subscriptions
             .borrow_mut()
-            .push((local_sub_id, cancel_core.clone()));
+            .push((local_sub_id, handle.clone()));
 
         cx.start(async move {
-            spawn(async move {
-                while let Some(ev) = channel.next().await {
-                    if cancelled.load(Ordering::Acquire) {
-                        break;
-                    }
-                    listener.post(ev);
-                }
-                if let Some(cancel) = unregister
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take()
-                {
-                    cancel();
-                }
-            });
+            spawn(pump.run(move |ev| {
+                listener.post(ev);
+            }));
         });
 
         let weak_subs = Rc::downgrade(&self.subscriptions);
         let weak_locals = Rc::downgrade(&locals);
         Stop::new(move || {
-            cancel_core();
+            handle.cancel();
             if let Some(subs) = weak_subs.upgrade() {
-                subs.borrow_mut()
-                    .retain(|(entry_id, _)| *entry_id != sub_id);
+                subs.borrow_mut().retain(|entry| entry.id != sub_id);
             }
             if let Some(locals) = weak_locals.upgrade() {
                 locals
