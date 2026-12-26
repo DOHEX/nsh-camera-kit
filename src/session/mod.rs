@@ -5,9 +5,11 @@ mod lease;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::task::{Context, Poll, Waker};
 
 use nsh_core::element::{EngineId, Owner, create_root, engine_id};
 use nsh_core::platform::Lifecycle;
@@ -17,9 +19,9 @@ use self::consumers::FrameConsumers;
 pub use self::consumers::{FrameConsumerOptions, FrameSubscription};
 use self::lease::DeviceLease;
 use crate::backend::{
-    AttachedPreviews, BackendSessionEvent, BackendSubscription, CameraBackend, CaptureHandle,
-    CaptureStartRequest, FrameSink, PreferredPixelFormat, PreviewAttachment, PreviewViewId,
-    SessionEventObserver, active_backend, is_surface_supported,
+    AttachedPreviews, BackendFuture, BackendSessionEvent, BackendSubscription, CameraBackend,
+    CaptureHandle, CaptureStartRequest, FrameSink, PreferredPixelFormat, PreviewAttachment,
+    PreviewViewId, SessionEventObserver, active_backend, is_surface_supported,
 };
 use crate::camera::{CameraSubscription, EventReceiver};
 use crate::channel::{EventChannel, OneShot, StopFlag};
@@ -210,6 +212,495 @@ struct ActiveDeviceSubscription {
     subscription: BackendSubscription,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HardwarePauseState {
+    Known(bool),
+    Uncertain,
+}
+
+struct PauseWaiterWakers {
+    wakers: Mutex<Vec<(u64, Waker)>>,
+}
+
+impl PauseWaiterWakers {
+    fn new() -> Self {
+        Self {
+            wakers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn register(&self, id: u64, waker: &Waker) {
+        let mut wakers = self
+            .wakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, existing)) = wakers.iter_mut().find(|(entry_id, _)| *entry_id == id) {
+            if !existing.will_wake(waker) {
+                existing.clone_from(waker);
+            }
+        } else {
+            wakers.push((id, waker.clone()));
+        }
+    }
+
+    fn remove(&self, id: u64) {
+        let mut wakers = self
+            .wakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        wakers.retain(|(entry_id, _)| *entry_id != id);
+    }
+
+    fn wake_all(&self) {
+        let wakers = {
+            let mut guard = self
+                .wakers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for (_, waker) in wakers {
+            waker.wake();
+        }
+    }
+}
+
+impl std::task::Wake for PauseWaiterWakers {
+    fn wake(self: Arc<Self>) {
+        self.wake_all();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wake_all();
+    }
+}
+
+struct PauseWaiter {
+    id: u64,
+    target_paused: bool,
+    slot: Arc<OneShot<Result<(), CameraError>>>,
+}
+
+fn settle_pause_waiters(waiters: Vec<PauseWaiter>, result: Result<(), CameraError>) {
+    for waiter in waiters {
+        waiter.slot.resolve(result.clone());
+    }
+}
+
+struct PendingPause {
+    capture_epoch: u64,
+    capture: Arc<dyn CaptureHandle>,
+    desired_paused: bool,
+    in_flight_target: Option<bool>,
+    in_flight_future: Option<BackendFuture<Result<(), CameraError>>>,
+    polling: bool,
+    next_waiter_id: u64,
+    waiters: Vec<PauseWaiter>,
+    wakers: Arc<PauseWaiterWakers>,
+}
+
+struct PauseRegistration {
+    waiter_id: u64,
+    slot: Arc<OneShot<Result<(), CameraError>>>,
+    superseded: Vec<PauseWaiter>,
+}
+
+impl PendingPause {
+    fn new(
+        capture_epoch: u64,
+        capture: Arc<dyn CaptureHandle>,
+        target_paused: bool,
+    ) -> (Self, PauseRegistration) {
+        let slot = Arc::new(OneShot::new());
+        let waiter_id = 1;
+        let pending = Self {
+            capture_epoch,
+            capture,
+            desired_paused: target_paused,
+            in_flight_target: None,
+            in_flight_future: None,
+            polling: false,
+            next_waiter_id: 2,
+            waiters: vec![PauseWaiter {
+                id: waiter_id,
+                target_paused,
+                slot: slot.clone(),
+            }],
+            wakers: Arc::new(PauseWaiterWakers::new()),
+        };
+        (
+            pending,
+            PauseRegistration {
+                waiter_id,
+                slot,
+                superseded: Vec::new(),
+            },
+        )
+    }
+
+    fn update_target(&mut self, target_paused: bool) -> PauseRegistration {
+        let mut superseded = Vec::new();
+        if self.desired_paused != target_paused {
+            self.desired_paused = target_paused;
+            let mut kept = Vec::new();
+            for waiter in self.waiters.drain(..) {
+                if waiter.target_paused == target_paused {
+                    kept.push(waiter);
+                } else {
+                    self.wakers.remove(waiter.id);
+                    superseded.push(waiter);
+                }
+            }
+            self.waiters = kept;
+        }
+        let id = self.next_waiter_id;
+        self.next_waiter_id = id.wrapping_add(1);
+        let slot = Arc::new(OneShot::new());
+        self.waiters.push(PauseWaiter {
+            id,
+            target_paused,
+            slot: slot.clone(),
+        });
+        PauseRegistration {
+            waiter_id: id,
+            slot,
+            superseded,
+        }
+    }
+
+    fn settle_all(self, result: Result<(), CameraError>) {
+        let PendingPause {
+            in_flight_future,
+            waiters,
+            wakers,
+            ..
+        } = self;
+        drop(in_flight_future);
+        settle_pause_waiters(waiters, result);
+        wakers.wake_all();
+    }
+}
+
+struct PausePollGuard<'a> {
+    inner: &'a SessionInner,
+    capture_epoch: u64,
+    armed: bool,
+}
+
+impl Drop for PausePollGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let wakers = {
+            let mut data = self.inner.lock_data();
+            let Some(pending) = data
+                .pending_pause
+                .as_mut()
+                .filter(|pending| pending.capture_epoch == self.capture_epoch)
+            else {
+                return;
+            };
+            pending.polling = false;
+            pending.in_flight_target = None;
+            pending.wakers.clone()
+        };
+        wakers.wake_all();
+    }
+}
+
+struct PauseFuture<'a> {
+    inner: &'a SessionInner,
+    capture_epoch: u64,
+    waiter_id: u64,
+    slot: Arc<OneShot<Result<(), CameraError>>>,
+}
+
+impl Future for PauseFuture<'_> {
+    type Output = Result<(), CameraError>;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        enum Step {
+            Ready(Result<(), CameraError>),
+            Pending,
+            Drive {
+                driver_waker: Waker,
+                capture: Arc<dyn CaptureHandle>,
+                target: bool,
+                future: Option<BackendFuture<Result<(), CameraError>>>,
+            },
+        }
+
+        loop {
+            let step = {
+                let mut data = self.inner.lock_data();
+                if let Some(result) = self.slot.try_take() {
+                    Step::Ready(result)
+                } else if let Some(pending) = data
+                    .pending_pause
+                    .as_mut()
+                    .filter(|pending| pending.capture_epoch == self.capture_epoch)
+                {
+                    pending.wakers.register(self.waiter_id, cx.waker());
+                    if let Poll::Ready(result) = self.slot.poll_wait(cx) {
+                        Step::Ready(result)
+                    } else if pending.polling {
+                        Step::Pending
+                    } else {
+                        pending.polling = true;
+                        let driver_waker = Waker::from(pending.wakers.clone());
+                        let (future, target) = if let (Some(future), Some(target)) =
+                            (pending.in_flight_future.take(), pending.in_flight_target)
+                        {
+                            (Some(future), target)
+                        } else {
+                            let target = pending.desired_paused;
+                            pending.in_flight_target = Some(target);
+                            (None, target)
+                        };
+                        let capture = pending.capture.clone();
+                        Step::Drive {
+                            driver_waker,
+                            capture,
+                            target,
+                            future,
+                        }
+                    }
+                } else {
+                    Step::Ready(
+                        self.slot
+                            .try_take()
+                            .unwrap_or_else(|| Err(superseded_error())),
+                    )
+                }
+            };
+
+            let (driver_waker, capture, target, existing_future) = match step {
+                Step::Ready(result) => return Poll::Ready(result),
+                Step::Pending => return Poll::Pending,
+                Step::Drive {
+                    driver_waker,
+                    capture,
+                    target,
+                    future,
+                } => (driver_waker, capture, target, future),
+            };
+
+            let mut poll_guard = PausePollGuard {
+                inner: self.inner,
+                capture_epoch: self.capture_epoch,
+                armed: true,
+            };
+            let mut future = existing_future.unwrap_or_else(|| capture.set_paused(target));
+            let mut driver_cx = Context::from_waker(&driver_waker);
+            match future.as_mut().poll(&mut driver_cx) {
+                Poll::Pending => {
+                    let outcome = {
+                        let mut data = self.inner.lock_data();
+                        if let Some(pending) = data
+                            .pending_pause
+                            .as_mut()
+                            .filter(|pending| pending.capture_epoch == self.capture_epoch)
+                        {
+                            pending.in_flight_future = Some(future);
+                            pending.polling = false;
+                            poll_guard.armed = false;
+                            self.slot.try_take().map(Some)
+                        } else {
+                            poll_guard.armed = false;
+                            Some(None)
+                        }
+                    };
+                    return match outcome {
+                        None => Poll::Pending,
+                        Some(Some(result)) => Poll::Ready(result),
+                        Some(None) => Poll::Ready(
+                            self.slot
+                                .try_take()
+                                .unwrap_or_else(|| Err(superseded_error())),
+                        ),
+                    };
+                }
+                Poll::Ready(result) => {
+                    drop(future);
+                    let finish = {
+                        let mut data = self.inner.lock_data();
+                        poll_guard.armed = false;
+                        let matches_epoch = data
+                            .pending_pause
+                            .as_ref()
+                            .is_some_and(|pending| pending.capture_epoch == self.capture_epoch);
+                        if !matches_epoch {
+                            None
+                        } else {
+                            match result {
+                                Ok(()) => {
+                                    data.hardware_paused = HardwarePauseState::Known(target);
+                                    let desired = data
+                                        .pending_pause
+                                        .as_ref()
+                                        .expect("pending pause checked")
+                                        .desired_paused;
+                                    if desired == target {
+                                        let pending = data.pending_pause.take().expect("checked");
+                                        let final_state = if target {
+                                            CameraSessionState::Paused
+                                        } else {
+                                            CameraSessionState::Running
+                                        };
+                                        let transition = if matches!(
+                                            data.state,
+                                            CameraSessionState::Running
+                                                | CameraSessionState::Paused
+                                        ) && data.state != final_state
+                                        {
+                                            let previous = data.state;
+                                            data.state = final_state;
+                                            Some(CameraStateEvent::new(previous, final_state))
+                                        } else {
+                                            None
+                                        };
+                                        Some(Ok((
+                                            transition,
+                                            None,
+                                            pending,
+                                            Ok(()),
+                                            data.snapshot_observers(),
+                                        )))
+                                    } else {
+                                        let pending = data.pending_pause.as_mut().expect("checked");
+                                        pending.polling = false;
+                                        pending.in_flight_target = None;
+                                        Some(Err(()))
+                                    }
+                                }
+                                Err(error) => {
+                                    let desired = data
+                                        .pending_pause
+                                        .as_ref()
+                                        .expect("pending pause checked")
+                                        .desired_paused;
+                                    if desired != target {
+                                        if data.hardware_paused
+                                            == HardwarePauseState::Known(desired)
+                                        {
+                                            let pending =
+                                                data.pending_pause.take().expect("checked");
+                                            let final_state = if desired {
+                                                CameraSessionState::Paused
+                                            } else {
+                                                CameraSessionState::Running
+                                            };
+                                            let transition = if matches!(
+                                                data.state,
+                                                CameraSessionState::Running
+                                                    | CameraSessionState::Paused
+                                            ) && data.state != final_state
+                                            {
+                                                let previous = data.state;
+                                                data.state = final_state;
+                                                Some(CameraStateEvent::new(previous, final_state))
+                                            } else {
+                                                None
+                                            };
+                                            Some(Ok((
+                                                transition,
+                                                None,
+                                                pending,
+                                                Ok(()),
+                                                data.snapshot_observers(),
+                                            )))
+                                        } else {
+                                            let pending =
+                                                data.pending_pause.as_mut().expect("checked");
+                                            pending.polling = false;
+                                            pending.in_flight_target = None;
+                                            Some(Err(()))
+                                        }
+                                    } else {
+                                        let pending = data.pending_pause.take().expect("checked");
+                                        let transition = match data.hardware_paused {
+                                            HardwarePauseState::Known(hw_paused)
+                                                if matches!(
+                                                    data.state,
+                                                    CameraSessionState::Running
+                                                        | CameraSessionState::Paused
+                                                ) =>
+                                            {
+                                                let actual_state = if hw_paused {
+                                                    CameraSessionState::Paused
+                                                } else {
+                                                    CameraSessionState::Running
+                                                };
+                                                if data.state != actual_state {
+                                                    let previous = data.state;
+                                                    data.state = actual_state;
+                                                    Some(CameraStateEvent::new(
+                                                        previous,
+                                                        actual_state,
+                                                    ))
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            _ => None,
+                                        };
+                                        Some(Ok((
+                                            transition,
+                                            Some(error.clone()),
+                                            pending,
+                                            Err(error),
+                                            data.snapshot_observers(),
+                                        )))
+                                    }
+                                }
+                            }
+                        }
+                    };
+
+                    match finish {
+                        None => {
+                            return Poll::Ready(
+                                self.slot
+                                    .try_take()
+                                    .unwrap_or_else(|| Err(superseded_error())),
+                            );
+                        }
+                        Some(Err(())) => continue,
+                        Some(Ok((transition, error_event, pending, settle_result, observers))) => {
+                            if let Some(state_event) = transition {
+                                emit_to(&observers, CameraSessionEvent::State(state_event));
+                            }
+                            if let Some(error) = error_event {
+                                emit_to(
+                                    &observers,
+                                    CameraSessionEvent::Error(CameraErrorEvent::from_error(&error)),
+                                );
+                            }
+                            pending.settle_all(settle_result.clone());
+                            return Poll::Ready(self.slot.try_take().unwrap_or(settle_result));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PauseFuture<'_> {
+    fn drop(&mut self) {
+        let mut data = self.inner.lock_data();
+        if let Some(pending) = data
+            .pending_pause
+            .as_mut()
+            .filter(|pending| pending.capture_epoch == self.capture_epoch)
+        {
+            pending.wakers.remove(self.waiter_id);
+            pending.waiters.retain(|waiter| waiter.id != self.waiter_id);
+        }
+    }
+}
+
 struct SessionData {
     config: CameraSessionConfig,
     state: CameraSessionState,
@@ -224,7 +715,8 @@ struct SessionData {
     backend: Option<Arc<dyn CameraBackend>>,
     capture: Option<Arc<dyn CaptureHandle>>,
     capture_token: Option<u64>,
-    pausing_generation: Option<u64>,
+    hardware_paused: HardwarePauseState,
+    pending_pause: Option<PendingPause>,
     pending_switch: Option<PendingSwitch>,
     frame_consumers: FrameConsumers,
     lease: Option<DeviceLease>,
@@ -254,7 +746,8 @@ impl SessionData {
             backend: None,
             capture: None,
             capture_token: None,
-            pausing_generation: None,
+            hardware_paused: HardwarePauseState::Known(false),
+            pending_pause: None,
             pending_switch: None,
             frame_consumers: FrameConsumers::new(),
             lease: None,
@@ -309,19 +802,41 @@ impl SessionData {
     fn take_capture(&mut self) -> Option<Arc<dyn CaptureHandle>> {
         self.bump_capture_epoch();
         self.capture_token = None;
+        self.hardware_paused = HardwarePauseState::Known(false);
         self.capture.take()
     }
 
-    fn set_capture(&mut self, capture: Arc<dyn CaptureHandle>, capture_token: u64) {
+    fn set_capture(
+        &mut self,
+        capture: Arc<dyn CaptureHandle>,
+        capture_token: u64,
+        applied_paused: bool,
+    ) {
         self.bump_capture_epoch();
         self.capture_token = Some(capture_token);
+        self.hardware_paused = HardwarePauseState::Known(applied_paused);
         self.capture = Some(capture);
     }
 
     fn lends_frames_from(&self, capture_token: u64) -> bool {
         self.state == CameraSessionState::Running
             && self.capture_token == Some(capture_token)
-            && self.pausing_generation != Some(self.generation)
+            && self.hardware_paused != HardwarePauseState::Known(true)
+            && self.pending_pause.as_ref().is_none_or(|pending| {
+                !pending.desired_paused && pending.in_flight_target != Some(true)
+            })
+    }
+
+    fn desired_active_state(&self, fallback: CameraSessionState) -> CameraSessionState {
+        if let Some(pending) = self.pending_pause.as_ref() {
+            if pending.desired_paused {
+                CameraSessionState::Paused
+            } else {
+                CameraSessionState::Running
+            }
+        } else {
+            fallback
+        }
     }
 
     fn pending_target_state(
@@ -379,6 +894,7 @@ impl SessionData {
             lease: self.lease.take(),
             device_subscription: self.take_device_subscription(),
             pending_switch: self.pending_switch.take(),
+            pending_pause: self.pending_pause.take(),
         };
         (released, controls_reset)
     }
@@ -405,11 +921,15 @@ struct ReleasedHardware {
     lease: Option<DeviceLease>,
     device_subscription: Option<BackendSubscription>,
     pending_switch: Option<PendingSwitch>,
+    pending_pause: Option<PendingPause>,
 }
 
 impl ReleasedHardware {
     fn settle_pending(&mut self, result: Result<(), CameraError>) {
         if let Some(pending) = self.pending_switch.take() {
+            pending.settle_all(result.clone());
+        }
+        if let Some(pending) = self.pending_pause.take() {
             pending.settle_all(result);
         }
     }
@@ -417,6 +937,9 @@ impl ReleasedHardware {
     fn release_sync(mut self) {
         if let Some(sub) = self.device_subscription.take() {
             sub.cancel();
+        }
+        if let Some(pending) = self.pending_pause.take() {
+            pending.settle_all(Err(superseded_error()));
         }
         if let Some(capture) = self.capture.take() {
             capture.stop_sync();
@@ -429,25 +952,14 @@ impl ReleasedHardware {
         if let Some(sub) = self.device_subscription.take() {
             sub.cancel();
         }
+        if let Some(pending) = self.pending_pause.take() {
+            pending.settle_all(Err(superseded_error()));
+        }
         if let Some(capture) = self.capture.take() {
             let _ = capture.stop().await;
         }
         drop(self.lease.take());
         self.settle_pending(Err(superseded_error()));
-    }
-}
-
-struct PausingGuard<'a> {
-    inner: &'a SessionInner,
-    generation: u64,
-}
-
-impl Drop for PausingGuard<'_> {
-    fn drop(&mut self) {
-        let mut data = self.inner.lock_data();
-        if data.pausing_generation == Some(self.generation) {
-            data.pausing_generation = None;
-        }
     }
 }
 
@@ -1370,11 +1882,14 @@ impl CameraSession {
             match data.state {
                 CameraSessionState::Closed => return Err(closed_error()),
                 CameraSessionState::Running
-                    if data.capture.is_some() && data.pending_switch.is_none() =>
+                    if data.capture.is_some()
+                        && data.pending_switch.is_none()
+                        && data.pending_pause.is_none()
+                        && data.hardware_paused == HardwarePauseState::Known(false) =>
                 {
                     StartPlan::AlreadyRunning
                 }
-                CameraSessionState::Paused
+                CameraSessionState::Running | CameraSessionState::Paused
                     if data.capture.is_some() && data.pending_switch.is_none() =>
                 {
                     StartPlan::ResumePaused
@@ -1505,24 +2020,18 @@ impl CameraSession {
                 slot: Arc<OneShot<Result<(), CameraError>>>,
                 superseded: Vec<PendingSwitchWaiter>,
             },
-            ApplyToCapture {
-                my_gen: u64,
-                capture: Arc<dyn CaptureHandle>,
+            AwaitPendingPause {
+                capture_epoch: u64,
+                waiter_id: u64,
+                slot: Arc<OneShot<Result<(), CameraError>>>,
+                superseded: Vec<PauseWaiter>,
             },
         }
 
-        let (expected_from, target_state, verb) = if paused {
-            (
-                CameraSessionState::Running,
-                CameraSessionState::Paused,
-                "pause",
-            )
+        let (target_state, verb) = if paused {
+            (CameraSessionState::Paused, "pause")
         } else {
-            (
-                CameraSessionState::Paused,
-                CameraSessionState::Running,
-                "resume",
-            )
+            (CameraSessionState::Running, "resume")
         };
 
         let plan = {
@@ -1536,8 +2045,20 @@ impl CameraSession {
                     {
                         let (slot, superseded) = pending.update_target(target_state);
                         PausePlan::AwaitPendingSwitch { slot, superseded }
-                    } else if data.state == target_state {
+                    } else if data.pending_pause.is_none()
+                        && data.state == target_state
+                        && data.hardware_paused == HardwarePauseState::Known(paused)
+                    {
                         PausePlan::Done
+                    } else if let Some(pending) = data.pending_pause.as_mut() {
+                        let capture_epoch = pending.capture_epoch;
+                        let reg = pending.update_target(paused);
+                        PausePlan::AwaitPendingPause {
+                            capture_epoch,
+                            waiter_id: reg.waiter_id,
+                            slot: reg.slot,
+                            superseded: reg.superseded,
+                        }
                     } else {
                         let Some(capture) = data.capture.clone() else {
                             return Err(CameraError::new(
@@ -1545,12 +2066,15 @@ impl CameraSession {
                                 "camera session has no active capture handle",
                             ));
                         };
-                        data.generation = data.generation.wrapping_add(1);
-                        let my_gen = data.generation;
-                        if paused {
-                            data.pausing_generation = Some(my_gen);
+                        let capture_epoch = data.capture_epoch;
+                        let (pending, reg) = PendingPause::new(capture_epoch, capture, paused);
+                        data.pending_pause = Some(pending);
+                        PausePlan::AwaitPendingPause {
+                            capture_epoch,
+                            waiter_id: reg.waiter_id,
+                            slot: reg.slot,
+                            superseded: reg.superseded,
                         }
-                        PausePlan::ApplyToCapture { my_gen, capture }
                     }
                 }
                 state => {
@@ -1562,37 +2086,28 @@ impl CameraSession {
             }
         };
 
-        let (my_gen, capture) = match plan {
-            PausePlan::Done => return Ok(()),
+        match plan {
+            PausePlan::Done => Ok(()),
             PausePlan::AwaitPendingSwitch { slot, superseded } => {
                 settle_waiters(superseded, Err(superseded_error()));
-                return slot.wait().await;
+                slot.wait().await
             }
-            PausePlan::ApplyToCapture { my_gen, capture } => (my_gen, capture),
-        };
-
-        let _pausing = paused.then_some(PausingGuard {
-            inner: &self.inner,
-            generation: my_gen,
-        });
-        if let Err(error) = capture.set_paused(paused).await {
-            self.emit_error_if_current(my_gen, &error);
-            return Err(error);
+            PausePlan::AwaitPendingPause {
+                capture_epoch,
+                waiter_id,
+                slot,
+                superseded,
+            } => {
+                settle_pause_waiters(superseded, Err(superseded_error()));
+                PauseFuture {
+                    inner: &self.inner,
+                    capture_epoch,
+                    waiter_id,
+                    slot,
+                }
+                .await
+            }
         }
-
-        let (transition, observers) = {
-            let mut data = self.inner.lock_data();
-            if data.generation != my_gen || data.state != expected_from {
-                return Err(superseded_error());
-            }
-            data.state = target_state;
-            (
-                CameraStateEvent::new(expected_from, target_state),
-                data.snapshot_observers(),
-            )
-        };
-        emit_to(&observers, CameraSessionEvent::State(transition));
-        Ok(())
     }
 
     /// Updates the session configuration and applies it immediately when capturing.
@@ -1663,6 +2178,7 @@ impl CameraSession {
                             lease: data.lease.take(),
                             device_subscription: data.take_device_subscription(),
                             pending_switch: data.pending_switch.take(),
+                            pending_pause: data.pending_pause.take(),
                         };
                         ConfigurePlan::ResumeBackground {
                             my_gen,
@@ -1874,6 +2390,7 @@ impl CameraSession {
                             lease: data.lease.take(),
                             device_subscription: data.take_device_subscription(),
                             pending_switch: data.pending_switch.take(),
+                            pending_pause: data.pending_pause.take(),
                         };
                         Some((my_gen, resume_state, reason, released))
                     } else {
@@ -2248,6 +2765,7 @@ impl CameraSession {
                     capture: Option<Arc<dyn CaptureHandle>>,
                     lease: Option<DeviceLease>,
                     pending_switch: Option<PendingSwitch>,
+                    pending_pause: Option<PendingPause>,
                     observers: Vec<SessionObserver>,
                 }
 
@@ -2259,7 +2777,9 @@ impl CameraSession {
                     match data.state {
                         CameraSessionState::Running | CameraSessionState::Paused => {
                             let previous = data.state;
-                            let resume_state = data.pending_target_state(data.generation, previous);
+                            let resume_state = data.desired_active_state(
+                                data.pending_target_state(data.generation, previous),
+                            );
                             data.generation = data.generation.wrapping_add(1);
                             data.state = CameraSessionState::Interrupted;
                             data.interruption = Some(ActiveInterruption::new(resume_state, true));
@@ -2272,6 +2792,7 @@ impl CameraSession {
                                 capture: data.take_capture(),
                                 lease: data.lease.take(),
                                 pending_switch: data.pending_switch.take(),
+                                pending_pause: data.pending_pause.take(),
                                 observers: data.snapshot_observers(),
                             })
                         }
@@ -2289,6 +2810,7 @@ impl CameraSession {
                                 capture: data.take_capture(),
                                 lease: data.lease.take(),
                                 pending_switch: data.pending_switch.take(),
+                                pending_pause: data.pending_pause.take(),
                                 observers: data.snapshot_observers(),
                             })
                         }
@@ -2305,6 +2827,7 @@ impl CameraSession {
                                 capture: data.take_capture(),
                                 lease: data.lease.take(),
                                 pending_switch: data.pending_switch.take(),
+                                pending_pause: data.pending_pause.take(),
                                 observers: data.snapshot_observers(),
                             })
                         }
@@ -2312,6 +2835,9 @@ impl CameraSession {
                     }
                 };
                 if let Some(suspension) = suspension {
+                    if let Some(pending) = suspension.pending_pause {
+                        pending.settle_all(Err(superseded_error()));
+                    }
                     if let Some(capture) = suspension.capture {
                         let _ = capture.stop().await;
                     }
@@ -2456,7 +2982,7 @@ impl CameraSession {
             handle: capture,
             controls: applied_controls,
             capture_token,
-            ..
+            paused: applied_paused,
         } = self
             .open_capture_for_generation(&backend, my_gen, &resolved, target_state, requested_stab)
             .await?;
@@ -2498,7 +3024,7 @@ impl CameraSession {
             data.active = Some(resolved);
             data.preview_rotation = capture.preview_rotation();
             let installed = capture.clone();
-            data.set_capture(capture, capture_token);
+            data.set_capture(capture, capture_token, applied_paused);
             data.interruption =
                 startup_interruption.map(|_| ActiveInterruption::new(target_state, false));
             let preview = data.take_preview_notification();
@@ -2742,7 +3268,8 @@ impl CameraSession {
             }
             data.generation = data.generation.wrapping_add(1);
             let my_gen = data.generation;
-            let initial_target = data.pending_target_state(expected_gen, target_state);
+            let initial_target =
+                data.desired_active_state(data.pending_target_state(expected_gen, data.state));
             data.watched_device_id = Some(resolved.device.id.clone());
             data.backend = Some(backend.clone());
             let old_released = ReleasedHardware {
@@ -2752,6 +3279,7 @@ impl CameraSession {
                 pending_switch: data
                     .pending_switch
                     .replace(PendingSwitch::new(my_gen, initial_target)),
+                pending_pause: data.pending_pause.take(),
             };
             (my_gen, old_released)
         };
@@ -2797,7 +3325,7 @@ impl CameraSession {
                     let capture = capture.into_inner();
                     data.preview_rotation = capture.preview_rotation();
                     let installed = capture.clone();
-                    data.set_capture(capture, capture_token);
+                    data.set_capture(capture, capture_token, applied_paused);
                     let previous_state = data.state;
                     let startup_interruption = data.pending_startup_interruption.take();
                     let (state_transition, interruption_event) =
@@ -2968,7 +3496,7 @@ fn handle_hotplug_update(
         },
         Disconnected {
             previous: CameraSessionState,
-            released: ReleasedHardware,
+            released: Box<ReleasedHardware>,
             controls_reset: Option<CameraControlsEvent>,
             preview: Option<PreviewNotification>,
             observers: Vec<SessionObserver>,
@@ -3025,7 +3553,7 @@ fn handle_hotplug_update(
             let observers = data.snapshot_observers();
             HotplugOutcome::Disconnected {
                 previous,
-                released,
+                released: Box::new(released),
                 controls_reset,
                 preview,
                 observers,
@@ -3094,7 +3622,7 @@ fn handle_backend_event(
     };
     match event {
         BackendSessionEvent::Interrupted { reason } => {
-            let (previous, observers) = {
+            let (previous, interrupted_pause, observers) = {
                 let mut data = inner.lock_data();
                 if !source.is_current(&data) || data.state == CameraSessionState::Closed {
                     return;
@@ -3110,10 +3638,26 @@ fn handle_backend_event(
                     return;
                 }
                 let previous = data.state;
+                let interrupted_pause = data.pending_pause.take();
+                let resume_state = if let Some(pending) = interrupted_pause.as_ref() {
+                    if pending.in_flight_target.is_some() {
+                        data.hardware_paused = HardwarePauseState::Uncertain;
+                    }
+                    if pending.desired_paused {
+                        CameraSessionState::Paused
+                    } else {
+                        CameraSessionState::Running
+                    }
+                } else {
+                    previous
+                };
                 data.state = CameraSessionState::Interrupted;
-                data.interruption = Some(ActiveInterruption::new(previous, false));
-                (previous, data.snapshot_observers())
+                data.interruption = Some(ActiveInterruption::new(resume_state, false));
+                (previous, interrupted_pause, data.snapshot_observers())
             };
+            if let Some(pending) = interrupted_pause {
+                pending.settle_all(Err(superseded_error()));
+            }
             emit_to(
                 &observers,
                 CameraSessionEvent::State(CameraStateEvent::new(
@@ -3140,6 +3684,7 @@ fn handle_backend_event(
                     capture: Option<Arc<dyn CaptureHandle>>,
                     lease: Option<DeviceLease>,
                     pending_switch: Option<PendingSwitch>,
+                    pending_pause: Option<PendingPause>,
                     observers: Vec<SessionObserver>,
                 },
             }
@@ -3169,6 +3714,7 @@ fn handle_backend_event(
                         capture: data.take_capture(),
                         lease: data.lease.take(),
                         pending_switch: data.pending_switch.take(),
+                        pending_pause: data.pending_pause.take(),
                         observers: data.snapshot_observers(),
                     }
                 } else if active.reconfigure_on_resume {
@@ -3185,6 +3731,7 @@ fn handle_backend_event(
                         lease: data.lease.take(),
                         device_subscription: data.take_device_subscription(),
                         pending_switch: data.pending_switch.take(),
+                        pending_pause: data.pending_pause.take(),
                     };
                     ResumeOutcome::Reconfigure {
                         backend,
@@ -3239,8 +3786,12 @@ fn handle_backend_event(
                     capture,
                     lease,
                     pending_switch,
+                    pending_pause,
                     observers,
                 } => {
+                    if let Some(pending) = pending_pause {
+                        pending.settle_all(Err(superseded_error()));
+                    }
                     if let Some(capture) = capture {
                         capture.stop_sync();
                     }

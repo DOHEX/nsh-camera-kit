@@ -2309,3 +2309,328 @@ fn late_completion_after_next_acquisition_and_close_never_displaces_capture_or_r
 
     block_on_ready(second.close());
 }
+
+#[test]
+fn dropped_pending_pause_reconciles_on_resume_and_resumes_frame_lending() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let states: Rc<RefCell<Vec<(CameraSessionState, CameraSessionState)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let state_sink = states.clone();
+    let _state_sub = session.on_state(move |ev| {
+        state_sink.borrow_mut().push((ev.previous, ev.state));
+    });
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let delivered_cb = delivered.clone();
+    let _frame_sub = session.on_frame(move |_| {
+        delivered_cb.fetch_add(1, Ordering::Relaxed);
+    });
+    let pixels = [17u8; 16];
+    let frame = tiny_bgra_frame(&pixels);
+
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(delivered.load(Ordering::Relaxed), 1);
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    fake.set_defer_pause_changes(true);
+    let mut dropped_pause = Box::pin(session.pause());
+    assert!(matches!(
+        dropped_pause.as_mut().poll(&mut cx),
+        Poll::Pending
+    ));
+    assert_eq!(fake.pending_pause_change_count(), 1);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+    drop(dropped_pause);
+
+    assert!(fake.complete_next_pause_change(Ok(())));
+    assert_eq!(fake.active_captures().len(), 1);
+    assert!(fake.active_captures()[0].paused);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+
+    let mut resume_fut = Box::pin(session.resume());
+    assert!(matches!(resume_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(fake.pending_pause_change_count(), 1);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+
+    assert!(fake.complete_next_pause_change(Ok(())));
+    assert!(matches!(
+        resume_fut.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert!(!fake.active_captures()[0].paused);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(delivered.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        *states.borrow(),
+        vec![
+            (CameraSessionState::Idle, CameraSessionState::Starting),
+            (CameraSessionState::Starting, CameraSessionState::Running),
+        ]
+    );
+
+    let mut dropped_pause_for_start = Box::pin(session.pause());
+    assert!(matches!(
+        dropped_pause_for_start.as_mut().poll(&mut cx),
+        Poll::Pending
+    ));
+    drop(dropped_pause_for_start);
+    assert!(fake.complete_next_pause_change(Ok(())));
+    assert!(fake.active_captures()[0].paused);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+
+    fake.set_defer_pause_changes(false);
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert!(!fake.active_captures()[0].paused);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(delivered.load(Ordering::Relaxed), 3);
+
+    block_on_ready(session.close());
+}
+
+#[test]
+fn same_device_format_reconfigure_during_completed_pause_preserves_format_and_resumes_live_capture()
+{
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let hd = CameraFormat::new(1920, 1080, 15.0, 30.0);
+    let sd = CameraFormat::new(1280, 720, 15.0, 60.0);
+
+    let session = CameraSession::new(
+        CameraSessionConfig::new()
+            .with_device_id("fake-back")
+            .with_format(hd),
+    );
+    let states: Rc<RefCell<Vec<(CameraSessionState, CameraSessionState)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let state_sink = states.clone();
+    let _state_sub = session.on_state(move |ev| {
+        state_sink.borrow_mut().push((ev.previous, ev.state));
+    });
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let delivered_cb = delivered.clone();
+    let _frame_sub = session.on_frame(move |_| {
+        delivered_cb.fetch_add(1, Ordering::Relaxed);
+    });
+    let pixels = [29u8; 16];
+    let frame = tiny_bgra_frame(&pixels);
+
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(session.format(), Some(hd));
+    assert_eq!(fake.active_captures()[0].format, hd);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(delivered.load(Ordering::Relaxed), 1);
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    fake.set_defer_pause_changes(true);
+    let mut pause_fut = Box::pin(session.pause());
+    assert!(matches!(pause_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(fake.pending_pause_change_count(), 1);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+
+    assert!(fake.complete_next_pause_change(Ok(())));
+    assert!(fake.active_captures()[0].paused);
+
+    block_on_ready(
+        session.configure(
+            CameraSessionConfig::new()
+                .with_device_id("fake-back")
+                .with_format(sd),
+        ),
+    )
+    .unwrap();
+    assert_eq!(session.format(), Some(sd));
+    assert_eq!(fake.active_captures()[0].format, sd);
+
+    assert!(matches!(
+        pause_fut.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert_eq!(session.format(), Some(sd));
+    assert!(fake.active_captures()[0].paused);
+    assert_eq!(fake.active_captures()[0].format, sd);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+
+    fake.set_defer_pause_changes(false);
+    block_on_ready(session.resume()).unwrap();
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(session.format(), Some(sd));
+    assert!(!fake.active_captures()[0].paused);
+    assert_eq!(fake.active_captures()[0].format, sd);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(delivered.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        *states.borrow(),
+        vec![
+            (CameraSessionState::Idle, CameraSessionState::Starting),
+            (CameraSessionState::Starting, CameraSessionState::Running),
+            (CameraSessionState::Running, CameraSessionState::Paused),
+            (CameraSessionState::Paused, CameraSessionState::Running),
+        ]
+    );
+
+    block_on_ready(session.close());
+}
+
+#[test]
+fn superseded_pause_and_resume_acknowledgements_cannot_undo_newer_transitions() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let states: Rc<RefCell<Vec<(CameraSessionState, CameraSessionState)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let state_sink = states.clone();
+    let _state_sub = session.on_state(move |ev| {
+        state_sink.borrow_mut().push((ev.previous, ev.state));
+    });
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let delivered_cb = delivered.clone();
+    let _frame_sub = session.on_frame(move |_| {
+        delivered_cb.fetch_add(1, Ordering::Relaxed);
+    });
+    let pixels = [33u8; 16];
+    let frame = tiny_bgra_frame(&pixels);
+
+    block_on_ready(session.start()).unwrap();
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    fake.set_defer_pause_changes(true);
+    let mut pause_fut = Box::pin(session.pause());
+    assert!(matches!(pause_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+
+    let mut resume_fut = Box::pin(session.resume());
+    assert!(matches!(resume_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(
+        pause_fut.as_mut().poll(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+
+    assert!(fake.complete_next_pause_change(Ok(())));
+    assert!(matches!(resume_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(fake.active_captures()[0].paused);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+
+    assert!(fake.complete_next_pause_change(Ok(())));
+    assert!(matches!(
+        resume_fut.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert!(!fake.active_captures()[0].paused);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(delivered.load(Ordering::Relaxed), 1);
+
+    let mut paused_again = Box::pin(session.pause());
+    assert!(matches!(paused_again.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(fake.complete_next_pause_change(Ok(())));
+    assert!(matches!(
+        paused_again.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert!(fake.active_captures()[0].paused);
+
+    let mut superseded_resume = Box::pin(session.resume());
+    assert!(matches!(
+        superseded_resume.as_mut().poll(&mut cx),
+        Poll::Pending
+    ));
+    let mut overriding_pause = Box::pin(session.pause());
+    assert!(matches!(
+        overriding_pause.as_mut().poll(&mut cx),
+        Poll::Pending
+    ));
+    assert!(matches!(
+        superseded_resume.as_mut().poll(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+
+    assert!(fake.complete_next_pause_change(Ok(())));
+    assert!(matches!(
+        overriding_pause.as_mut().poll(&mut cx),
+        Poll::Pending
+    ));
+    assert!(!fake.active_captures()[0].paused);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+
+    assert!(fake.complete_next_pause_change(Ok(())));
+    assert!(matches!(
+        overriding_pause.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert!(fake.active_captures()[0].paused);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+
+    fake.set_defer_pause_changes(false);
+    block_on_ready(session.resume()).unwrap();
+    assert_eq!(session.state(), CameraSessionState::Running);
+    fake.set_defer_pause_changes(true);
+
+    let mut second_pause = Box::pin(session.pause());
+    assert!(matches!(second_pause.as_mut().poll(&mut cx), Poll::Pending));
+    block_on_ready(session.stop()).unwrap();
+    assert!(matches!(
+        second_pause.as_mut().poll(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+    assert!(fake.complete_next_pause_change(Ok(())));
+    assert_eq!(session.state(), CameraSessionState::Idle);
+    assert!(fake.active_captures().is_empty());
+
+    fake.set_defer_pause_changes(false);
+    block_on_ready(session.start()).unwrap();
+    fake.set_defer_pause_changes(true);
+    let mut pause_before_close = Box::pin(session.pause());
+    assert!(matches!(
+        pause_before_close.as_mut().poll(&mut cx),
+        Poll::Pending
+    ));
+    block_on_ready(session.close());
+    assert!(matches!(
+        pause_before_close.as_mut().poll(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+    assert!(fake.complete_next_pause_change(Ok(())));
+    assert_eq!(session.state(), CameraSessionState::Closed);
+    assert!(fake.active_captures().is_empty());
+
+    assert_eq!(
+        *states.borrow(),
+        vec![
+            (CameraSessionState::Idle, CameraSessionState::Starting),
+            (CameraSessionState::Starting, CameraSessionState::Running),
+            (CameraSessionState::Running, CameraSessionState::Paused),
+            (CameraSessionState::Paused, CameraSessionState::Running),
+            (CameraSessionState::Running, CameraSessionState::Idle),
+            (CameraSessionState::Idle, CameraSessionState::Starting),
+            (CameraSessionState::Starting, CameraSessionState::Running),
+            (CameraSessionState::Running, CameraSessionState::Closed),
+        ]
+    );
+}
