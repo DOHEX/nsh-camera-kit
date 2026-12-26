@@ -63,6 +63,7 @@ function SessionHarness() {
   const errorTrail = signal<string>("none");
   const interruptedTrail = signal<string>("none");
   const controlsTrail = signal<string>("none");
+  const controlsCount = signal<number>(0);
   const lastAction = signal<string>("ready");
 
   const append = (sig: typeof stateTrail, entry: string) => {
@@ -82,6 +83,7 @@ function SessionHarness() {
     snapshot.set(formatSnapshot(primary));
   });
   primary.on("controls", (ev: CameraControlsEvent) => {
+    controlsCount.update((count) => count + 1);
     append(
       controlsTrail,
       `z=${ev.zoom}/t=${ev.torch}:${ev.torchLevel}/ev=${ev.exposureBias}/f=${ev.focusMode}/e=${ev.exposureMode}/s=${ev.stabilization}`,
@@ -190,6 +192,9 @@ function SessionHarness() {
       </Text>
       <Text testID="controls" class="text-xs text-foreground">
         {`controls:${controlsTrail()}`}
+      </Text>
+      <Text testID="controls-count" class="text-xs text-foreground">
+        {`controls-count:${controlsCount()}`}
       </Text>
       <Text testID="action" class="text-xs text-foreground">
         {`action:${lastAction()}`}

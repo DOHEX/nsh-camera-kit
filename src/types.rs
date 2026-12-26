@@ -425,16 +425,6 @@ impl Default for CameraControlsEvent {
 }
 
 impl CameraControlsEvent {
-    pub(crate) fn clamp_ordered(value: f64, a: f64, b: f64) -> f64 {
-        let low = a.min(b);
-        let high = a.max(b);
-        if low.is_finite() && high.is_finite() {
-            value.clamp(low, high)
-        } else {
-            value
-        }
-    }
-
     pub(crate) fn set_torch_state(&mut self, mode: TorchMode) {
         self.torch = mode;
         self.torch_level = match mode {
@@ -464,30 +454,6 @@ impl CameraControlsEvent {
         self.exposure_mode = mode;
         if mode == ExposureMode::ContinuousAuto {
             self.exposure_point = None;
-        }
-    }
-
-    pub(crate) fn clamp_for_device(&mut self, device: &CameraDevice) {
-        self.zoom = Self::clamp_ordered(self.zoom, device.min_zoom, device.max_zoom);
-        if !device.has_torch {
-            self.set_torch_state(TorchMode::Off);
-        } else if !device.supports_torch_level {
-            self.set_torch_state(self.torch);
-        }
-        if !device.supports_focus_point {
-            self.focus_point = None;
-        }
-        if !device.supports_exposure_point {
-            self.exposure_point = None;
-        }
-        self.exposure_bias = match device.exposure_bias_range {
-            Some(range) if range.min.is_finite() && range.max.is_finite() => {
-                Self::clamp_ordered(self.exposure_bias, range.min, range.max)
-            }
-            _ => 0.0,
-        };
-        if !device.supports_stabilization {
-            self.stabilization = StabilizationMode::Off;
         }
     }
 }
