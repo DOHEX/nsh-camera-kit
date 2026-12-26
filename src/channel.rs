@@ -217,18 +217,27 @@ impl<T> OneShot<T> {
         }
     }
 
+    pub(crate) fn poll_wait(&self, cx: &mut std::task::Context<'_>) -> Poll<T> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(value) = state.0.take() {
+            return Poll::Ready(value);
+        }
+        state.1 = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    pub(crate) fn try_take(&self) -> Option<T> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0
+            .take()
+    }
+
     pub(crate) async fn wait(&self) -> T {
-        poll_fn(|cx| {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(value) = state.0.take() {
-                return Poll::Ready(value);
-            }
-            state.1 = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await
+        poll_fn(|cx| self.poll_wait(cx)).await
     }
 }
