@@ -2757,3 +2757,271 @@ fn switch_device_during_deferred_pause_supersedes_pause_and_opens_running() {
 
     block_on_ready(session.close());
 }
+
+#[test]
+fn ownership_reopens_after_release_and_keeps_ebusy_while_active_across_lifecycles() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let assert_busy = |device_id: &str| {
+        let competitor = CameraSession::new(CameraSessionConfig::new().with_device_id(device_id));
+        let err = block_on_ready(competitor.start()).unwrap_err();
+        assert_eq!(err.kind(), CameraErrorKind::Busy);
+        assert_eq!(err.code(), EBUSY);
+        block_on_ready(competitor.close());
+    };
+    let assert_reopens = |device_id: &str| {
+        let competitor = CameraSession::new(CameraSessionConfig::new().with_device_id(device_id));
+        block_on_ready(competitor.start()).unwrap();
+        block_on_ready(competitor.stop()).unwrap();
+        block_on_ready(competitor.close());
+    };
+
+    let owner = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    block_on_ready(owner.start()).unwrap();
+    assert_busy("fake-back");
+    block_on_ready(owner.stop()).unwrap();
+    assert_reopens("fake-back");
+
+    block_on_ready(owner.start()).unwrap();
+    block_on_ready(owner.switch_device("fake-front")).unwrap();
+    assert_reopens("fake-back");
+    assert_busy("fake-front");
+    block_on_ready(owner.close());
+    assert_reopens("fake-front");
+
+    let dropped = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    block_on_ready(dropped.start()).unwrap();
+    assert_busy("fake-back");
+    drop(dropped);
+    assert!(fake.active_captures().is_empty());
+    assert_reopens("fake-back");
+
+    fake.set_start_error(Some(CameraError::new(
+        CameraErrorKind::Io,
+        "transient open failure",
+    )));
+    let failed = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    assert_eq!(block_on_ready(failed.start()).unwrap_err().code(), EIO);
+    fake.set_start_error(None);
+    assert_reopens("fake-back");
+
+    fake.set_defer_starts(true);
+    abandon_pending_start(&failed);
+    fake.set_defer_starts(false);
+    assert_reopens("fake-back");
+    assert!(fake.complete_next_start());
+    assert_reopens("fake-back");
+
+    block_on_ready(failed.close());
+}
+
+#[test]
+fn late_attempt_cannot_release_successor_lease_or_publish_frames() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let delivered_cb = delivered.clone();
+    let _frame_sub = session.on_frame(move |_| {
+        delivered_cb.fetch_add(1, Ordering::Relaxed);
+    });
+    let pixels = [45u8; 16];
+    let frame = tiny_bgra_frame(&pixels);
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    fake.set_defer_starts(true);
+    let mut stale_start = Box::pin(session.start());
+    assert!(matches!(stale_start.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(fake.pending_start_count(), 1);
+
+    fake.set_defer_starts(false);
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert!(fake.complete_next_start());
+    assert_eq!(fake.active_captures().len(), 2);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(delivered.load(Ordering::Relaxed), 1);
+
+    assert!(matches!(
+        stale_start.as_mut().poll(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+    drop(stale_start);
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(fake.active_captures().len(), 1);
+    assert_eq!(fake.active_captures()[0].device_id, "fake-back");
+
+    let back_competitor =
+        CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    assert_eq!(
+        block_on_ready(back_competitor.start()).unwrap_err().code(),
+        EBUSY
+    );
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(delivered.load(Ordering::Relaxed), 2);
+
+    fake.set_defer_starts(true);
+    let mut stale_switch = Box::pin(session.switch_device("fake-front"));
+    assert!(matches!(stale_switch.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(fake.pending_start_count(), 1);
+
+    fake.set_defer_starts(false);
+    block_on_ready(session.switch_device("fake-front")).unwrap();
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(
+        session.device().as_ref().map(|d| d.id.as_str()),
+        Some("fake-front")
+    );
+
+    assert!(fake.complete_next_start());
+    assert_eq!(fake.active_captures().len(), 2);
+    assert_eq!(fake.push_frame("fake-front", &frame), 1);
+    assert_eq!(delivered.load(Ordering::Relaxed), 3);
+
+    assert!(matches!(
+        stale_switch.as_mut().poll(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+    drop(stale_switch);
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(fake.active_captures().len(), 1);
+    assert_eq!(fake.active_captures()[0].device_id, "fake-front");
+
+    let front_competitor =
+        CameraSession::new(CameraSessionConfig::new().with_device_id("fake-front"));
+    assert_eq!(
+        block_on_ready(front_competitor.start()).unwrap_err().code(),
+        EBUSY
+    );
+    assert_eq!(fake.push_frame("fake-front", &frame), 1);
+    assert_eq!(delivered.load(Ordering::Relaxed), 4);
+
+    block_on_ready(back_competitor.close());
+    block_on_ready(front_competitor.close());
+    block_on_ready(session.close());
+}
+
+#[component]
+fn BackgroundWatchProbe() -> impl IntoElement {
+    let session = CameraSession::new(
+        CameraSessionConfig::new()
+            .with_device_id("fake-back")
+            .with_pause_in_background(true),
+    );
+    let state = signal(SharedString::from("Idle"));
+    let last_error = signal(SharedString::from("none"));
+    let _state_sub = stored(Some(session.on_state(move |ev| {
+        state.set(SharedString::from(format!("{:?}", ev.state)));
+    })));
+    let _err_sub = stored(Some(session.on_error(move |ev| {
+        last_error.set(SharedString::from(ev.code));
+    })));
+    let start_session = session.clone();
+    let _keep = stored(session);
+    spawn(async move {
+        let _ = start_session.start().await;
+    });
+    nsh_core::element::desktop::window()
+        .id("main")
+        .content(move || {
+            view()
+                .child(text(move || format!("state:{}", state.get())))
+                .child(text(move || format!("err:{}", last_error.get())))
+        })
+}
+
+#[test]
+fn background_interrupted_session_releases_hardware_while_preserving_hotplug_watch()
+-> Result<(), String> {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let mut app = Headless::start(EngineConfig {
+        context: fake.engine_context(),
+        ..EngineConfig::new(Root::of::<BackgroundWatchProbe>())
+    })
+    .map_err(|error| error.to_string())?;
+    app.wait_for("text:state:Running")?;
+
+    let _guard = fake.enter();
+    let competitor = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    assert_eq!(
+        block_on_ready(competitor.start()).unwrap_err().code(),
+        EBUSY
+    );
+
+    app.set_environment("background", |env| env.lifecycle = Lifecycle::Background)?;
+    app.wait_for("text:state:Interrupted")?;
+    assert!(fake.active_captures().is_empty());
+
+    block_on_ready(competitor.start()).unwrap();
+    block_on_ready(competitor.stop()).unwrap();
+    block_on_ready(competitor.close());
+
+    assert!(fake.unplug_device("fake-back"));
+    app.wait_for("text:state:Idle")?;
+    app.wait_for(&format!("text:err:{ENOENT}"))?;
+    Ok(())
+}
+
+#[test]
+fn cancelling_interrupted_recovery_releases_staged_lease_and_returns_to_idle() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(
+        CameraSessionConfig::new()
+            .with_device_id("fake-back")
+            .with_pause_in_background(true),
+    );
+    block_on_ready(session.start()).unwrap();
+    fake.inject_interruption(InterruptionReason::System);
+    assert_eq!(session.state(), CameraSessionState::Interrupted);
+
+    block_on_ready(session.switch_device("fake-front")).unwrap();
+    fake.set_defer_starts(true);
+    fake.end_interruption(InterruptionReason::System);
+    assert_eq!(session.state(), CameraSessionState::Interrupted);
+    assert_eq!(fake.pending_start_count(), 1);
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut recovery = Box::pin(session.switch_device("fake-back"));
+    assert!(matches!(recovery.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(session.state(), CameraSessionState::Interrupted);
+    assert_eq!(fake.pending_start_count(), 2);
+    drop(recovery);
+    assert_eq!(session.state(), CameraSessionState::Idle);
+    assert!(fake.active_captures().is_empty());
+
+    fake.set_defer_starts(false);
+    let front_competitor =
+        CameraSession::new(CameraSessionConfig::new().with_device_id("fake-front"));
+    block_on_ready(front_competitor.start()).unwrap();
+    block_on_ready(front_competitor.stop()).unwrap();
+    block_on_ready(front_competitor.close());
+
+    let back_competitor =
+        CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    block_on_ready(back_competitor.start()).unwrap();
+    block_on_ready(back_competitor.stop()).unwrap();
+    block_on_ready(back_competitor.close());
+
+    assert!(fake.complete_next_start());
+    assert!(fake.complete_next_start());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while !fake.active_captures().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(fake.active_captures().is_empty());
+
+    block_on_ready(session.close());
+}
