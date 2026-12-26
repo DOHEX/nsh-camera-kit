@@ -1,10 +1,10 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak as RcWeak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use nsh_core::element::engine_id;
+use nsh_core::element::{EngineId, engine_id};
 use nsh_core::prelude::spawn;
 
 use crate::camera::{CameraSubscription, EventReceiver};
@@ -16,13 +16,19 @@ use crate::types::{
 };
 
 type DirectSessionListener = Rc<dyn Fn(CameraSessionEvent)>;
+type EngineListenerCallback = Rc<dyn Fn(CameraSessionEvent)>;
+type HubCloseCallback = Box<dyn FnOnce(u64)>;
 type ObserverCallback = Box<dyn Fn(CameraSessionEvent) + Send + Sync>;
 
 thread_local! {
     static DIRECT_SESSION_LISTENERS: RefCell<HashMap<u64, DirectSessionListener>> =
         RefCell::new(HashMap::new());
+    static ENGINE_EVENT_HUBS: RefCell<HashMap<(u64, EngineId), Rc<EngineEventHub>>> =
+        RefCell::new(HashMap::new());
 }
 
+static NEXT_SESSION_EVENTS_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_ENGINE_HUB_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_DIRECT_SESSION_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +56,7 @@ impl EventFilter {
 struct ObserverEntry {
     id: u64,
     filter: EventFilter,
-    active: AtomicBool,
+    active: Arc<AtomicBool>,
     callback: ObserverCallback,
 }
 
@@ -92,23 +98,19 @@ impl EventRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn add(&self, filter: EventFilter, callback: ObserverCallback) -> Arc<ObserverEntry> {
+    fn add(&self, filter: EventFilter, callback: ObserverCallback) -> (u64, Arc<AtomicBool>) {
         let mut state = self.lock_state();
         let id = state.next_id;
         state.next_id = id.wrapping_add(1);
+        let active = Arc::new(AtomicBool::new(true));
         let entry = Arc::new(ObserverEntry {
             id,
             filter,
-            active: AtomicBool::new(true),
+            active: active.clone(),
             callback,
         });
-        state.entries = state
-            .entries
-            .iter()
-            .cloned()
-            .chain([entry.clone()])
-            .collect();
-        entry
+        state.entries = state.entries.iter().cloned().chain([entry]).collect();
+        (id, active)
     }
 
     fn register(
@@ -116,10 +118,11 @@ impl EventRegistry {
         filter: EventFilter,
         callback: ObserverCallback,
     ) -> ObserverRegistration {
-        let entry = self.add(filter, callback);
+        let (entry_id, active) = self.add(filter, callback);
         ObserverRegistration {
             registry: Arc::downgrade(self),
-            entry,
+            entry_id,
+            active,
         }
     }
 
@@ -151,58 +154,161 @@ impl EventRegistry {
 
 struct ObserverRegistration {
     registry: Weak<EventRegistry>,
-    entry: Arc<ObserverEntry>,
+    entry_id: u64,
+    active: Arc<AtomicBool>,
 }
 
 impl ObserverRegistration {
     fn cancel(&self) {
-        if !self.entry.deactivate() {
+        if !self.active.swap(false, Ordering::AcqRel) {
             return;
         }
         if let Some(registry) = self.registry.upgrade() {
-            registry.remove_inactive(self.entry.id);
+            registry.remove_inactive(self.entry_id);
         }
     }
 }
 
-pub(super) struct EngineSubscriptionHandle {
-    cancelled: AtomicBool,
-    channel: Arc<EventChannel<CameraSessionEvent>>,
-    registration: ObserverRegistration,
-}
+struct CloseOnDrop(Arc<EventChannel<CameraSessionEvent>>);
 
-impl EngineSubscriptionHandle {
-    pub(super) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.channel.close();
-        self.registration.cancel();
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-    }
-}
-
-struct EngineTaskGuard(Arc<EngineSubscriptionHandle>);
-
-impl Drop for EngineTaskGuard {
+impl Drop for CloseOnDrop {
     fn drop(&mut self) {
-        self.0.cancel();
+        self.0.close();
+    }
+}
+
+#[derive(Clone)]
+struct EngineListenerEntry {
+    id: u64,
+    filter: EventFilter,
+    active: Rc<Cell<bool>>,
+    callback: EngineListenerCallback,
+}
+
+pub(super) struct EngineEventHub {
+    hub_id: u64,
+    closed: Cell<bool>,
+    next_listener_id: Cell<u64>,
+    listeners: RefCell<Vec<EngineListenerEntry>>,
+    channel: Arc<EventChannel<CameraSessionEvent>>,
+    registration: RefCell<Option<ObserverRegistration>>,
+    on_close: RefCell<Option<HubCloseCallback>>,
+}
+
+impl EngineEventHub {
+    pub(super) fn hub_id(&self) -> u64 {
+        self.hub_id
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.get()
+    }
+
+    pub(super) fn subscribe(
+        self: &Rc<Self>,
+        filter: EventFilter,
+        callback: impl Fn(CameraSessionEvent) + 'static,
+    ) -> EngineEventSubscription {
+        let listener_id = self.next_listener_id.get();
+        self.next_listener_id.set(listener_id.wrapping_add(1));
+        let active = Rc::new(Cell::new(true));
+        self.listeners.borrow_mut().push(EngineListenerEntry {
+            id: listener_id,
+            filter,
+            active: active.clone(),
+            callback: Rc::new(callback),
+        });
+        EngineEventSubscription {
+            hub: Rc::downgrade(self),
+            listener_id,
+            active,
+        }
+    }
+
+    fn unsubscribe(&self, listener_id: u64, active: &Cell<bool>) {
+        if !active.replace(false) {
+            return;
+        }
+        let empty = {
+            let mut listeners = self.listeners.borrow_mut();
+            listeners.retain(|entry| entry.id != listener_id);
+            listeners.is_empty()
+        };
+        if empty {
+            self.close();
+        }
+    }
+
+    pub(super) fn close(&self) {
+        if self.closed.replace(true) {
+            return;
+        }
+        self.channel.close();
+        if let Some(registration) = self.registration.borrow_mut().take() {
+            registration.cancel();
+        }
+        let listeners = std::mem::take(&mut *self.listeners.borrow_mut());
+        for entry in &listeners {
+            entry.active.set(false);
+        }
+        drop(listeners);
+        let on_close = self.on_close.borrow_mut().take();
+        if let Some(on_close) = on_close {
+            on_close(self.hub_id);
+        }
+    }
+
+    fn dispatch(&self, event: CameraSessionEvent) {
+        let entries = self.listeners.borrow().clone();
+        for entry in entries {
+            if self.closed.get() {
+                break;
+            }
+            if !entry.active.get() || !entry.filter.matches(&event) {
+                continue;
+            }
+            (entry.callback)(event.clone());
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct EngineEventSubscription {
+    hub: RcWeak<EngineEventHub>,
+    listener_id: u64,
+    active: Rc<Cell<bool>>,
+}
+
+impl EngineEventSubscription {
+    pub(super) fn cancel(&self) {
+        if let Some(hub) = self.hub.upgrade() {
+            hub.unsubscribe(self.listener_id, &self.active);
+        } else {
+            self.active.set(false);
+        }
+    }
+}
+
+struct EngineHubGuard(Rc<EngineEventHub>);
+
+impl Drop for EngineHubGuard {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
 pub(super) struct EngineEventPump {
-    guard: EngineTaskGuard,
+    guard: EngineHubGuard,
 }
 
 impl EngineEventPump {
-    pub(super) async fn run(self, deliver: impl Fn(CameraSessionEvent)) {
+    pub(super) async fn run(self) {
         let guard = self.guard;
         while let Some(event) = guard.0.channel.next().await {
-            if guard.0.is_cancelled() {
+            if guard.0.is_closed() {
                 break;
             }
-            deliver(event);
+            guard.0.dispatch(event);
         }
     }
 }
@@ -255,12 +361,14 @@ impl EventDispatcher {
 }
 
 pub(super) struct SessionEvents {
+    id: u64,
     registry: Arc<EventRegistry>,
 }
 
 impl SessionEvents {
     pub(super) fn new() -> Self {
         Self {
+            id: NEXT_SESSION_EVENTS_ID.fetch_add(1, Ordering::Relaxed),
             registry: Arc::new(EventRegistry::new()),
         }
     }
@@ -275,24 +383,30 @@ impl SessionEvents {
         self.registry.clear();
     }
 
-    pub(super) fn subscribe_engine(
+    pub(super) fn create_engine_hub(
         &self,
-        filter: EventFilter,
-    ) -> (Arc<EngineSubscriptionHandle>, EngineEventPump) {
+        on_close: impl FnOnce(u64) + 'static,
+    ) -> (Rc<EngineEventHub>, EngineEventPump) {
+        let hub_id = NEXT_ENGINE_HUB_ID.fetch_add(1, Ordering::Relaxed);
         let channel = Arc::new(EventChannel::new());
-        let observer_channel = channel.clone();
-        let registration = self
-            .registry
-            .register(filter, Box::new(move |event| observer_channel.push(event)));
-        let handle = Arc::new(EngineSubscriptionHandle {
-            cancelled: AtomicBool::new(false),
+        let observer_channel = CloseOnDrop(channel.clone());
+        let registration = self.registry.register(
+            EventFilter::All,
+            Box::new(move |event| observer_channel.0.push(event)),
+        );
+        let hub = Rc::new(EngineEventHub {
+            hub_id,
+            closed: Cell::new(false),
+            next_listener_id: Cell::new(1),
+            listeners: RefCell::new(Vec::new()),
             channel,
-            registration,
+            registration: RefCell::new(Some(registration)),
+            on_close: RefCell::new(Some(Box::new(on_close))),
         });
         let pump = EngineEventPump {
-            guard: EngineTaskGuard(handle.clone()),
+            guard: EngineHubGuard(hub.clone()),
         };
-        (handle, pump)
+        (hub, pump)
     }
 
     fn subscribe_filtered(
@@ -300,10 +414,38 @@ impl SessionEvents {
         filter: EventFilter,
         listener: impl Fn(CameraSessionEvent) + 'static,
     ) -> CameraSubscription {
-        if engine_id().is_some() {
-            let (handle, pump) = self.subscribe_engine(filter);
-            spawn(pump.run(listener));
-            return CameraSubscription::new(move || handle.cancel());
+        if let Some(current_engine) = engine_id() {
+            let key = (self.id, current_engine);
+            let existing = ENGINE_EVENT_HUBS.with(|hubs| {
+                hubs.borrow()
+                    .get(&key)
+                    .filter(|hub| !hub.is_closed())
+                    .cloned()
+            });
+            let (hub, new_pump) = if let Some(hub) = existing {
+                (hub, None)
+            } else {
+                let (hub, pump) = self.create_engine_hub(move |closed_hub_id| {
+                    let _ = ENGINE_EVENT_HUBS.try_with(|hubs| {
+                        if let Ok(mut hubs) = hubs.try_borrow_mut()
+                            && hubs
+                                .get(&key)
+                                .is_some_and(|entry| entry.hub_id() == closed_hub_id)
+                        {
+                            hubs.remove(&key);
+                        }
+                    });
+                });
+                ENGINE_EVENT_HUBS.with(|hubs| {
+                    hubs.borrow_mut().insert(key, hub.clone());
+                });
+                (hub, Some(pump))
+            };
+            let subscription = hub.subscribe(filter, listener);
+            if let Some(pump) = new_pump {
+                spawn(pump.run());
+            }
+            return CameraSubscription::new(move || subscription.cancel());
         }
 
         let listener_id = NEXT_DIRECT_SESSION_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
@@ -604,47 +746,104 @@ mod tests {
     }
 
     #[test]
-    fn engine_pump_filters_cancels_mid_stream_and_unregisters_on_drop() {
+    fn engine_hub_preserves_cross_kind_fifo_cancels_reentrantly_and_cleans_up_on_drop_and_clear() {
         let events = SessionEvents::new();
-        let (handle, pump) = events.subscribe_engine(EventFilter::State);
-        let delivered = Rc::new(RefCell::new(Vec::new()));
-        let cancel_handle = handle.clone();
-        let delivered_sink = delivered.clone();
-        let mut pump_fut = Box::pin(pump.run(move |event| {
-            if let CameraSessionEvent::State(state_event) = event {
-                delivered_sink
-                    .borrow_mut()
-                    .push((state_event.previous, state_event.state));
-                cancel_handle.cancel();
+        let closed_id = Rc::new(Cell::new(None));
+        let (hub, pump) = events.create_engine_hub({
+            let closed_id = closed_id.clone();
+            move |id| closed_id.set(Some(id))
+        });
+
+        let ordered = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+        let self_sub: Rc<RefCell<Option<EngineEventSubscription>>> = Rc::new(RefCell::new(None));
+        let sibling_sub: Rc<RefCell<Option<EngineEventSubscription>>> = Rc::new(RefCell::new(None));
+
+        let _state_sub = hub.subscribe(EventFilter::State, {
+            let ordered = ordered.clone();
+            move |_| ordered.borrow_mut().push("state")
+        });
+        let _controls_sub = hub.subscribe(EventFilter::Controls, {
+            let ordered = ordered.clone();
+            move |_| ordered.borrow_mut().push("controls")
+        });
+        let _error_sub = hub.subscribe(EventFilter::Error, {
+            let ordered = ordered.clone();
+            move |_| ordered.borrow_mut().push("error")
+        });
+        *self_sub.borrow_mut() = Some(hub.subscribe(EventFilter::State, {
+            let ordered = ordered.clone();
+            let self_sub = self_sub.clone();
+            let sibling_sub = sibling_sub.clone();
+            move |_| {
+                ordered.borrow_mut().push("self");
+                if let Some(sub) = self_sub.borrow_mut().take() {
+                    sub.cancel();
+                }
+                if let Some(sub) = sibling_sub.borrow_mut().take() {
+                    sub.cancel();
+                }
             }
+        }));
+        *sibling_sub.borrow_mut() = Some(hub.subscribe(EventFilter::State, {
+            let ordered = ordered.clone();
+            move |_| ordered.borrow_mut().push("sibling")
         }));
 
         let dispatcher = events.snapshot();
-        dispatcher.emit_interrupted(true, InterruptionReason::System);
         dispatcher.emit_state(CameraStateEvent::new(
-            CameraSessionState::Idle,
-            CameraSessionState::Starting,
-        ));
-        dispatcher.emit_state(CameraStateEvent::new(
-            CameraSessionState::Starting,
             CameraSessionState::Running,
+            CameraSessionState::Idle,
         ));
+        dispatcher.emit_controls(Some(controls_event(1.0)));
+        dispatcher.emit_error(&CameraError::new(CameraErrorKind::Io, "unplugged"));
 
         let mut cx = Context::from_waker(Waker::noop());
+        let mut pump_fut = Box::pin(pump.run());
+        assert!(matches!(
+            Pin::as_mut(&mut pump_fut).poll(&mut cx),
+            Poll::Pending
+        ));
+        assert_eq!(
+            *ordered.borrow(),
+            vec!["state", "self", "controls", "error"]
+        );
+        assert_eq!(closed_id.get(), None);
+        assert_eq!(events.snapshot().entries.len(), 1);
+
+        drop(dispatcher);
+        events.clear();
         assert!(matches!(
             Pin::as_mut(&mut pump_fut).poll(&mut cx),
             Poll::Ready(())
         ));
-        assert_eq!(
-            *delivered.borrow(),
-            vec![(CameraSessionState::Idle, CameraSessionState::Starting)]
-        );
+        assert_eq!(closed_id.get(), Some(hub.hub_id()));
         assert_eq!(events.snapshot().entries.len(), 0);
 
-        let (_dropped_handle, dropped_pump) = events.subscribe_engine(EventFilter::All);
+        let cleared_closed = Rc::new(Cell::new(None));
+        let (cleared_hub, cleared_pump) = events.create_engine_hub({
+            let cleared_closed = cleared_closed.clone();
+            move |id| cleared_closed.set(Some(id))
+        });
+        let _keep_sub = cleared_hub.subscribe(EventFilter::All, |_| {});
+        assert_eq!(events.snapshot().entries.len(), 1);
+        events.clear();
+        assert_eq!(events.snapshot().entries.len(), 0);
+        let mut cleared_fut = Box::pin(cleared_pump.run());
+        assert!(matches!(
+            Pin::as_mut(&mut cleared_fut).poll(&mut cx),
+            Poll::Ready(())
+        ));
+        assert_eq!(cleared_closed.get(), Some(cleared_hub.hub_id()));
+
+        let dropped_closed = Rc::new(Cell::new(None));
+        let (dropped_hub, dropped_pump) = events.create_engine_hub({
+            let dropped_closed = dropped_closed.clone();
+            move |id| dropped_closed.set(Some(id))
+        });
         assert_eq!(events.snapshot().entries.len(), 1);
         drop(dropped_pump);
         assert_eq!(events.snapshot().entries.len(), 0);
+        assert_eq!(dropped_closed.get(), Some(dropped_hub.hub_id()));
     }
 
     #[test]

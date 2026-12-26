@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak as RcWeak};
-use std::sync::{Arc, Weak};
+use std::sync::Weak;
 
 use nsh_core::element::{
     Arg, CallCx, Callback, Class, Instance, JsError, JsHost, JsIn, JsOwned, JsValue, Local,
@@ -8,7 +9,7 @@ use nsh_core::element::{
 };
 use nsh_core::prelude::spawn;
 
-use super::events::{EngineSubscriptionHandle, EventFilter};
+use super::events::{EngineEventHub, EngineEventSubscription, EventFilter};
 use super::{CameraSession as RustCameraSession, SessionInner};
 use crate::format::CameraSessionConfig;
 use crate::types::{
@@ -16,22 +17,6 @@ use crate::types::{
     CameraSessionEvent, CameraSessionState, CameraStateEvent, ExposureMode, FocusMode,
     NormalizedPoint, StabilizationMode, TorchMode,
 };
-
-struct JsSubscriptionEntry {
-    id: u64,
-    local_id: u64,
-    locals: RcWeak<JsCameraSessions>,
-    handle: Arc<EngineSubscriptionHandle>,
-}
-
-impl JsSubscriptionEntry {
-    fn cancel(&self) {
-        self.handle.cancel();
-        if let Some(locals) = self.locals.upgrade() {
-            locals.remove_subscription(self.local_id);
-        }
-    }
-}
 
 impl JsValue for RustCameraSession {
     fn ts_type(types: &mut TsTypes) -> String {
@@ -58,22 +43,26 @@ impl JsValue for RustCameraSession {
 struct JsCameraSessions {
     next_id: Cell<u64>,
     sessions: RefCell<Vec<(u64, Weak<SessionInner>)>>,
-    subscriptions: RefCell<Vec<(u64, Arc<EngineSubscriptionHandle>)>>,
+    hubs: RefCell<HashMap<u64, Rc<EngineEventHub>>>,
 }
 
 impl JsCameraSessions {
-    fn remove_subscription(&self, id: u64) {
-        self.subscriptions
-            .borrow_mut()
-            .retain(|(entry_id, _)| *entry_id != id);
+    fn remove_hub(&self, session_id: u64, hub_id: u64) {
+        if let Ok(mut hubs) = self.hubs.try_borrow_mut()
+            && hubs
+                .get(&session_id)
+                .is_some_and(|hub| hub.hub_id() == hub_id)
+        {
+            hubs.remove(&session_id);
+        }
     }
 }
 
 impl Local for JsCameraSessions {
     fn close(&self) {
-        let subscriptions = std::mem::take(&mut *self.subscriptions.borrow_mut());
-        for (_, handle) in subscriptions {
-            handle.cancel();
+        let hubs = std::mem::take(&mut *self.hubs.borrow_mut());
+        for (_, hub) in hubs {
+            hub.close();
         }
         let sessions = std::mem::take(&mut *self.sessions.borrow_mut());
         for (_, weak) in sessions {
@@ -168,7 +157,7 @@ pub struct CameraSession {
     owns_close_on_drop: bool,
     local_id: Option<(u64, RcWeak<JsCameraSessions>)>,
     next_sub_id: Cell<u64>,
-    subscriptions: Rc<RefCell<Vec<JsSubscriptionEntry>>>,
+    subscriptions: Rc<RefCell<Vec<(u64, EngineEventSubscription)>>>,
 }
 
 impl CameraSession {
@@ -197,8 +186,8 @@ impl CameraSession {
 impl Drop for CameraSession {
     fn drop(&mut self) {
         let active = std::mem::take(&mut *self.subscriptions.borrow_mut());
-        for entry in active {
-            entry.cancel();
+        for (_, subscription) in active {
+            subscription.cancel();
         }
         if let Some((id, locals)) = self.local_id.take()
             && let Some(locals) = locals.upgrade()
@@ -421,43 +410,48 @@ impl CameraSession {
         sys: System,
         cx: CallCx<'_>,
     ) -> Stop {
-        let (handle, pump) = self
-            .session
-            .subscribe_engine_events(EventFilter::from(event));
+        let locals = sys.locals.get::<JsCameraSessions>();
+        let session_id = self.session.id();
+        let existing = locals
+            .hubs
+            .borrow()
+            .get(&session_id)
+            .filter(|hub| !hub.is_closed())
+            .cloned();
+        let (hub, new_pump) = if let Some(hub) = existing {
+            (hub, None)
+        } else {
+            let weak_locals = Rc::downgrade(&locals);
+            let (hub, pump) = self.session.create_engine_event_hub(move |closed_hub_id| {
+                if let Some(locals) = weak_locals.upgrade() {
+                    locals.remove_hub(session_id, closed_hub_id);
+                }
+            });
+            locals.hubs.borrow_mut().insert(session_id, hub.clone());
+            (hub, Some(pump))
+        };
 
+        let subscription = hub.subscribe(EventFilter::from(event), move |ev| {
+            listener.post(ev);
+        });
         let sub_id = self.next_sub_id.get();
         self.next_sub_id.set(sub_id.wrapping_add(1));
-
-        let locals = sys.locals.get::<JsCameraSessions>();
-        let local_sub_id = locals.next_id.get();
-        locals.next_id.set(local_sub_id.wrapping_add(1));
-
-        self.subscriptions.borrow_mut().push(JsSubscriptionEntry {
-            id: sub_id,
-            local_id: local_sub_id,
-            locals: Rc::downgrade(&locals),
-            handle: handle.clone(),
-        });
-        locals
-            .subscriptions
+        self.subscriptions
             .borrow_mut()
-            .push((local_sub_id, handle.clone()));
+            .push((sub_id, subscription.clone()));
 
-        cx.start(async move {
-            spawn(pump.run(move |ev| {
-                listener.post(ev);
-            }));
-        });
+        if let Some(pump) = new_pump {
+            cx.start(async move {
+                spawn(pump.run());
+            });
+        }
 
         let weak_subs = Rc::downgrade(&self.subscriptions);
-        let weak_locals = Rc::downgrade(&locals);
         Stop::new(move || {
-            handle.cancel();
+            subscription.cancel();
             if let Some(subs) = weak_subs.upgrade() {
-                subs.borrow_mut().retain(|entry| entry.id != sub_id);
-            }
-            if let Some(locals) = weak_locals.upgrade() {
-                locals.remove_subscription(local_sub_id);
+                subs.borrow_mut()
+                    .retain(|(entry_id, _)| *entry_id != sub_id);
             }
         })
     }

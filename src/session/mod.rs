@@ -8,6 +8,7 @@ mod pause;
 
 use std::cell::Cell;
 use std::fmt;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -18,9 +19,7 @@ use nsh_core::prelude::{effect, lifecycle, spawn, untracked};
 use self::consumers::FrameConsumers;
 pub use self::consumers::{FrameConsumerOptions, FrameSubscription};
 use self::controls::{ControlCommand, ControlState, requested_stabilization, restore_to_capture};
-use self::events::{
-    EngineEventPump, EngineSubscriptionHandle, EventDispatcher, EventFilter, SessionEvents,
-};
+use self::events::{EngineEventHub, EngineEventPump, EventDispatcher, SessionEvents};
 use self::ownership::{
     CaptureAttempt, CaptureIdentity, CaptureOwnership, DeviceWatch, ReleasedCapture, StagedCapture,
 };
@@ -841,11 +840,11 @@ impl CameraSession {
         Arc::downgrade(&self.inner)
     }
 
-    pub(in crate::session) fn subscribe_engine_events(
+    pub(in crate::session) fn create_engine_event_hub(
         &self,
-        filter: EventFilter,
-    ) -> (Arc<EngineSubscriptionHandle>, EngineEventPump) {
-        self.inner.events.subscribe_engine(filter)
+        on_close: impl FnOnce(u64) + 'static,
+    ) -> (Rc<EngineEventHub>, EngineEventPump) {
+        self.inner.events.create_engine_hub(on_close)
     }
 
     pub(crate) fn close_sync(&self) {
