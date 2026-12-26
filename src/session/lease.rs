@@ -13,10 +13,10 @@ struct DeviceLeaseKey {
     device_id: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct LeaseOwner {
     session_id: u64,
-    token: u64,
+    active_tokens: Vec<u64>,
 }
 
 static DEVICE_LEASES: OnceLock<Mutex<HashMap<DeviceLeaseKey, LeaseOwner>>> = OnceLock::new();
@@ -43,16 +43,24 @@ impl DeviceLease {
             backend_id,
             device_id: device_id.to_owned(),
         };
-        if let Some(owner) = map.get(&key)
-            && owner.session_id != session_id
-        {
-            return Err(CameraError::new(
-                CameraErrorKind::Busy,
-                format!("camera device `{device_id}` is already in use by another session"),
-            ));
-        }
         let token = NEXT_LEASE_TOKEN.fetch_add(1, Ordering::Relaxed);
-        map.insert(key.clone(), LeaseOwner { session_id, token });
+        if let Some(owner) = map.get_mut(&key) {
+            if owner.session_id != session_id {
+                return Err(CameraError::new(
+                    CameraErrorKind::Busy,
+                    format!("camera device `{device_id}` is already in use by another session"),
+                ));
+            }
+            owner.active_tokens.push(token);
+        } else {
+            map.insert(
+                key.clone(),
+                LeaseOwner {
+                    session_id,
+                    active_tokens: vec![token],
+                },
+            );
+        }
         Ok(Self { key, token })
     }
 }
@@ -62,9 +70,13 @@ impl Drop for DeviceLease {
         let mut map = device_leases()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(owner) = map.get(&self.key)
-            && owner.token == self.token
-        {
+        let should_remove = if let Some(owner) = map.get_mut(&self.key) {
+            owner.active_tokens.retain(|token| *token != self.token);
+            owner.active_tokens.is_empty()
+        } else {
+            false
+        };
+        if should_remove {
             map.remove(&self.key);
         }
     }
