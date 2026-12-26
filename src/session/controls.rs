@@ -75,13 +75,16 @@ fn clamp_zoom(device: &CameraDevice, value: f64) -> f64 {
     clamp_ordered(value, device.min_zoom, device.max_zoom)
 }
 
-fn clamp_zoom_reply(device: &CameraDevice, applied: f64, fallback: f64) -> f64 {
-    let finite = if applied.is_finite() {
+fn finite_or(applied: f64, fallback: f64) -> f64 {
+    if applied.is_finite() {
         applied
     } else {
         fallback
-    };
-    clamp_zoom(device, finite)
+    }
+}
+
+fn clamp_zoom_reply(device: &CameraDevice, applied: f64, fallback: f64) -> f64 {
+    clamp_zoom(device, finite_or(applied, fallback))
 }
 
 fn clamp_torch_level(level: f64) -> f64 {
@@ -89,12 +92,7 @@ fn clamp_torch_level(level: f64) -> f64 {
 }
 
 fn clamp_torch_level_reply(applied: f64, fallback: f64) -> f64 {
-    let finite = if applied.is_finite() {
-        applied
-    } else {
-        fallback
-    };
-    clamp_torch_level(finite)
+    clamp_torch_level(finite_or(applied, fallback))
 }
 
 fn clamp_exposure_bias(range: ExposureBiasRange, ev: f64) -> f64 {
@@ -102,12 +100,7 @@ fn clamp_exposure_bias(range: ExposureBiasRange, ev: f64) -> f64 {
 }
 
 fn clamp_exposure_bias_reply(range: ExposureBiasRange, applied: f64, fallback: f64) -> f64 {
-    let finite = if applied.is_finite() {
-        applied
-    } else {
-        fallback
-    };
-    clamp_exposure_bias(range, finite)
+    clamp_exposure_bias(range, finite_or(applied, fallback))
 }
 
 fn validate_finite(value: f64, message: &str) -> Result<f64, CameraError> {
@@ -557,13 +550,20 @@ impl ControlState {
         })
     }
 
+    fn update_snapshot(
+        &mut self,
+        update: impl FnOnce(&mut CameraControlsEvent),
+    ) -> Option<CameraControlsEvent> {
+        let previous = self.snapshot;
+        update(&mut self.snapshot);
+        (self.snapshot != previous).then_some(self.snapshot)
+    }
+
     pub(super) fn replace_snapshot(
         &mut self,
         next: CameraControlsEvent,
     ) -> Option<CameraControlsEvent> {
-        let previous = self.snapshot;
-        self.snapshot = next;
-        (self.snapshot != previous).then_some(self.snapshot)
+        self.update_snapshot(|snapshot| *snapshot = next)
     }
 
     pub(super) fn apply_reconfigured(
@@ -571,26 +571,22 @@ impl ControlState {
         device: &CameraDevice,
         effective_stab: StabilizationMode,
     ) -> Option<CameraControlsEvent> {
-        let previous = self.snapshot;
-        clamp_controls_for_device(&mut self.snapshot, device);
-        self.snapshot.stabilization = effective_stabilization(device, effective_stab);
-        (self.snapshot != previous).then_some(self.snapshot)
+        self.update_snapshot(|snapshot| {
+            clamp_controls_for_device(snapshot, device);
+            snapshot.stabilization = effective_stabilization(device, effective_stab);
+        })
     }
 
     pub(super) fn clamp_for_device(
         &mut self,
         device: &CameraDevice,
     ) -> Option<CameraControlsEvent> {
-        let previous = self.snapshot;
-        clamp_controls_for_device(&mut self.snapshot, device);
-        (self.snapshot != previous).then_some(self.snapshot)
+        self.update_snapshot(|snapshot| clamp_controls_for_device(snapshot, device))
     }
 
     pub(super) fn reset(&mut self) -> Option<CameraControlsEvent> {
-        let previous = self.snapshot;
-        self.snapshot = CameraControlsEvent::default();
         self.seqs = ControlSeqs::default();
-        (self.snapshot != previous).then_some(self.snapshot)
+        self.update_snapshot(|snapshot| *snapshot = CameraControlsEvent::default())
     }
 }
 
