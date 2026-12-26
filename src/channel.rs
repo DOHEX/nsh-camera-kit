@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::{Condvar, Mutex};
-use std::task::{Poll, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 pub(crate) struct EventChannel<T> {
@@ -12,7 +13,69 @@ pub(crate) struct EventChannel<T> {
 struct EventChannelState<T> {
     queue: VecDeque<T>,
     closed: bool,
-    waker: Option<Waker>,
+    next_waiter_id: u64,
+    wakers: Vec<(u64, Waker)>,
+}
+
+impl<T> EventChannelState<T> {
+    fn register_waker(&mut self, waiter_id: &mut Option<u64>, waker: &Waker) {
+        let id = *waiter_id.get_or_insert_with(|| {
+            let id = self.next_waiter_id;
+            self.next_waiter_id = id.wrapping_add(1);
+            id
+        });
+        if let Some((_, existing)) = self.wakers.iter_mut().find(|(entry_id, _)| *entry_id == id) {
+            if !existing.will_wake(waker) {
+                existing.clone_from(waker);
+            }
+        } else {
+            self.wakers.push((id, waker.clone()));
+        }
+    }
+
+    fn remove_waker(&mut self, id: u64) {
+        self.wakers.retain(|(entry_id, _)| *entry_id != id);
+    }
+}
+
+struct NextFuture<'a, T> {
+    channel: &'a EventChannel<T>,
+    waiter_id: Option<u64>,
+}
+
+impl<T> Future for NextFuture<'_, T> {
+    type Output = Option<T>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = self
+            .channel
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closed {
+            self.waiter_id = None;
+            return Poll::Ready(None);
+        }
+        if let Some(item) = state.queue.pop_front() {
+            self.waiter_id = None;
+            return Poll::Ready(Some(item));
+        }
+        state.register_waker(&mut self.waiter_id, cx.waker());
+        Poll::Pending
+    }
+}
+
+impl<T> Drop for NextFuture<'_, T> {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter_id.take() {
+            let mut state = self
+                .channel
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.remove_waker(id);
+        }
+    }
 }
 
 impl<T> EventChannel<T> {
@@ -21,14 +84,15 @@ impl<T> EventChannel<T> {
             state: Mutex::new(EventChannelState {
                 queue: VecDeque::new(),
                 closed: false,
-                waker: None,
+                next_waiter_id: 1,
+                wakers: Vec::new(),
             }),
             notified: Condvar::new(),
         }
     }
 
     pub(crate) fn push(&self, item: T) {
-        let waker = {
+        let wakers = {
             let mut state = self
                 .state
                 .lock()
@@ -38,15 +102,15 @@ impl<T> EventChannel<T> {
             }
             state.queue.push_back(item);
             self.notified.notify_one();
-            state.waker.take()
+            std::mem::take(&mut state.wakers)
         };
-        if let Some(waker) = waker {
+        for (_, waker) in wakers {
             waker.wake();
         }
     }
 
     pub(crate) fn close(&self) {
-        let waker = {
+        let wakers = {
             let mut state = self
                 .state
                 .lock()
@@ -54,9 +118,9 @@ impl<T> EventChannel<T> {
             state.closed = true;
             state.queue.clear();
             self.notified.notify_all();
-            state.waker.take()
+            std::mem::take(&mut state.wakers)
         };
-        if let Some(waker) = waker {
+        for (_, waker) in wakers {
             waker.wake();
         }
     }
@@ -130,20 +194,10 @@ impl<T> EventChannel<T> {
     }
 
     pub(crate) async fn next(&self) -> Option<T> {
-        poll_fn(|cx| {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.closed {
-                return Poll::Ready(None);
-            }
-            if let Some(item) = state.queue.pop_front() {
-                return Poll::Ready(Some(item));
-            }
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
-        })
+        NextFuture {
+            channel: self,
+            waiter_id: None,
+        }
         .await
     }
 }

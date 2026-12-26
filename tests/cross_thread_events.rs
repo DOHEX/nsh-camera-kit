@@ -229,3 +229,180 @@ fn event_receiver_supports_blocking_recv_async_next_and_cross_thread_close() {
     drop(device_events);
     block_on_ready(session.close());
 }
+
+#[test]
+fn closing_event_receiver_wakes_multiple_waiters_and_keeps_peer_receiving_fifo() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Wake;
+
+    struct FlagWaker(AtomicBool);
+
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.install();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let target = Arc::new(session.events());
+    let peer = session.events();
+
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(
+        peer.try_recv(),
+        Some(CameraSessionEvent::State(CameraStateEvent::new(
+            CameraSessionState::Idle,
+            CameraSessionState::Starting,
+        )))
+    );
+    assert_eq!(
+        peer.try_recv(),
+        Some(CameraSessionEvent::State(CameraStateEvent::new(
+            CameraSessionState::Starting,
+            CameraSessionState::Running,
+        )))
+    );
+    assert!(target.try_recv().is_some());
+    assert!(target.try_recv().is_some());
+
+    let buffered = session.events();
+    assert_eq!(block_on_ready(session.set_zoom(2.0)).unwrap(), 2.0);
+    assert!(matches!(
+        peer.try_recv(),
+        Some(CameraSessionEvent::Controls(_))
+    ));
+    assert!(matches!(
+        target.try_recv(),
+        Some(CameraSessionEvent::Controls(_))
+    ));
+    buffered.close();
+    assert!(buffered.try_recv().is_none());
+
+    let waker_a = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker_b = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let async_waker_a = Waker::from(waker_a.clone());
+    let async_waker_b = Waker::from(waker_b.clone());
+    let mut next_a = Box::pin(target.next());
+    let mut next_b = Box::pin(target.next());
+    assert!(matches!(
+        next_a
+            .as_mut()
+            .poll(&mut Context::from_waker(&async_waker_a)),
+        Poll::Pending
+    ));
+    assert!(matches!(
+        next_b
+            .as_mut()
+            .poll(&mut Context::from_waker(&async_waker_b)),
+        Poll::Pending
+    ));
+
+    let barrier = Arc::new(Barrier::new(3));
+    let blocking_a = {
+        let rx = target.clone();
+        let barrier = barrier.clone();
+        thread::spawn(move || {
+            barrier.wait();
+            rx.recv()
+        })
+    };
+    let blocking_b = {
+        let rx = target.clone();
+        let barrier = barrier.clone();
+        thread::spawn(move || {
+            barrier.wait();
+            rx.recv_timeout(Duration::from_secs(5))
+        })
+    };
+
+    barrier.wait();
+    thread::sleep(Duration::from_millis(20));
+    target.close();
+
+    assert!(blocking_a.join().unwrap().is_none());
+    assert!(blocking_b.join().unwrap().is_none());
+    assert!(waker_a.0.load(Ordering::Acquire));
+    assert!(waker_b.0.load(Ordering::Acquire));
+    assert!(matches!(
+        next_a
+            .as_mut()
+            .poll(&mut Context::from_waker(&async_waker_a)),
+        Poll::Ready(None)
+    ));
+    assert!(matches!(
+        next_b
+            .as_mut()
+            .poll(&mut Context::from_waker(&async_waker_b)),
+        Poll::Ready(None)
+    ));
+
+    let worker_fake = fake.clone();
+    thread::spawn(move || {
+        worker_fake.inject_interruption(InterruptionReason::System);
+        worker_fake.end_interruption(InterruptionReason::System);
+        worker_fake.inject_session_error(
+            "fake-back",
+            CameraError::new(CameraErrorKind::Io, "post-close peer delivery"),
+        );
+    })
+    .join()
+    .unwrap();
+
+    assert!(target.try_recv().is_none());
+    assert!(buffered.try_recv().is_none());
+    assert_eq!(
+        peer.try_recv(),
+        Some(CameraSessionEvent::State(CameraStateEvent::new(
+            CameraSessionState::Running,
+            CameraSessionState::Interrupted,
+        )))
+    );
+    assert_eq!(
+        peer.try_recv(),
+        Some(CameraSessionEvent::Interrupted(
+            CameraInterruptedEvent::new(true, InterruptionReason::System)
+        ))
+    );
+    assert_eq!(
+        peer.try_recv(),
+        Some(CameraSessionEvent::State(CameraStateEvent::new(
+            CameraSessionState::Interrupted,
+            CameraSessionState::Running,
+        )))
+    );
+    assert_eq!(
+        peer.try_recv(),
+        Some(CameraSessionEvent::Interrupted(
+            CameraInterruptedEvent::new(false, InterruptionReason::System)
+        ))
+    );
+    assert_eq!(
+        peer.try_recv(),
+        Some(CameraSessionEvent::State(CameraStateEvent::new(
+            CameraSessionState::Running,
+            CameraSessionState::Idle,
+        )))
+    );
+    assert!(matches!(
+        peer.try_recv(),
+        Some(CameraSessionEvent::Controls(_))
+    ));
+    match peer.try_recv() {
+        Some(CameraSessionEvent::Error(err)) => {
+            assert_eq!(err.kind, CameraErrorKind::Io);
+            assert_eq!(err.message, "post-close peer delivery");
+        }
+        other => panic!("expected post-close error on peer, got {other:?}"),
+    }
+
+    drop(peer);
+    block_on_ready(session.close());
+}
