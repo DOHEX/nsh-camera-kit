@@ -2032,3 +2032,280 @@ fn switch_device_during_in_flight_system_interruption_recovery_supersedes_stale_
 
     block_on_ready(session.close());
 }
+
+#[test]
+fn dropping_pending_start_returns_to_idle_releases_lease_and_allows_competing_and_fresh_starts() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    fake.set_defer_starts(true);
+    let _guard = fake.enter();
+
+    let first = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let states: Rc<RefCell<Vec<(CameraSessionState, CameraSessionState)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let state_sink = states.clone();
+    let _state_sub = first.on_state(move |ev| {
+        state_sink.borrow_mut().push((ev.previous, ev.state));
+    });
+    let errors: Rc<RefCell<Vec<CameraErrorEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let error_sink = errors.clone();
+    let _err_sub = first.on_error(move |ev| {
+        error_sink.borrow_mut().push(ev);
+    });
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut start_fut = Box::pin(first.start());
+    assert!(matches!(start_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(first.state(), CameraSessionState::Starting);
+    assert_eq!(fake.pending_start_count(), 1);
+
+    drop(start_fut);
+
+    assert_eq!(first.state(), CameraSessionState::Idle);
+    assert_eq!(first.device(), None);
+    assert_eq!(first.format(), None);
+    assert!(fake.active_captures().is_empty());
+    assert_eq!(
+        *states.borrow(),
+        vec![
+            (CameraSessionState::Idle, CameraSessionState::Starting),
+            (CameraSessionState::Starting, CameraSessionState::Idle),
+        ]
+    );
+    assert!(errors.borrow().is_empty());
+
+    assert!(fake.complete_next_start());
+    assert_eq!(first.state(), CameraSessionState::Idle);
+    assert!(fake.active_captures().is_empty());
+    assert_eq!(
+        *states.borrow(),
+        vec![
+            (CameraSessionState::Idle, CameraSessionState::Starting),
+            (CameraSessionState::Starting, CameraSessionState::Idle),
+        ]
+    );
+    assert!(errors.borrow().is_empty());
+
+    fake.set_defer_starts(false);
+    let second = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    block_on_ready(second.start()).unwrap();
+    assert_eq!(second.state(), CameraSessionState::Running);
+    assert_eq!(fake.active_captures().len(), 1);
+    assert_eq!(fake.active_captures()[0].device_id, "fake-back");
+
+    let busy = block_on_ready(first.start()).unwrap_err();
+    assert_eq!(busy.kind(), CameraErrorKind::Busy);
+    assert_eq!(busy.code(), EBUSY);
+    assert_eq!(first.state(), CameraSessionState::Idle);
+    assert_eq!(second.state(), CameraSessionState::Running);
+
+    block_on_ready(second.stop()).unwrap();
+    assert!(fake.active_captures().is_empty());
+
+    block_on_ready(first.start()).unwrap();
+    assert_eq!(first.state(), CameraSessionState::Running);
+    assert_eq!(
+        first.device().as_ref().map(|d| d.id.as_str()),
+        Some("fake-back")
+    );
+    assert_eq!(fake.active_captures().len(), 1);
+    assert_eq!(fake.active_captures()[0].device_id, "fake-back");
+
+    block_on_ready(first.close());
+    block_on_ready(second.close());
+}
+
+fn abandon_pending_start(session: &CameraSession) {
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut start_fut = Box::pin(session.start());
+    assert!(matches!(start_fut.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(session.state(), CameraSessionState::Starting);
+    drop(start_fut);
+    assert_eq!(session.state(), CameraSessionState::Idle);
+}
+
+#[test]
+fn late_completion_after_next_acquisition_and_close_never_displaces_capture_or_revives_session() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let pixels = [21u8; 16];
+    let frame = tiny_bgra_frame(&pixels);
+
+    let first = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let first_states: Rc<RefCell<Vec<(CameraSessionState, CameraSessionState)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let first_state_sink = first_states.clone();
+    let _first_state_sub = first.on_state(move |ev| {
+        first_state_sink.borrow_mut().push((ev.previous, ev.state));
+    });
+    let first_errors: Rc<RefCell<Vec<CameraErrorEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let first_error_sink = first_errors.clone();
+    let _first_err_sub = first.on_error(move |ev| {
+        first_error_sink.borrow_mut().push(ev);
+    });
+    let first_frames = Arc::new(AtomicUsize::new(0));
+    let first_frames_cb = first_frames.clone();
+    let _first_frame_sub = first.on_frame(move |_| {
+        first_frames_cb.fetch_add(1, Ordering::Relaxed);
+    });
+
+    fake.set_defer_starts(true);
+    abandon_pending_start(&first);
+    assert_eq!(fake.pending_start_count(), 1);
+    assert_eq!(
+        *first_states.borrow(),
+        vec![
+            (CameraSessionState::Idle, CameraSessionState::Starting),
+            (CameraSessionState::Starting, CameraSessionState::Idle),
+        ]
+    );
+
+    fake.set_defer_starts(false);
+    let second = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let second_frames = Arc::new(AtomicUsize::new(0));
+    let second_frames_cb = second_frames.clone();
+    let _second_frame_sub = second.on_frame(move |_| {
+        second_frames_cb.fetch_add(1, Ordering::Relaxed);
+    });
+    block_on_ready(second.start()).unwrap();
+    assert_eq!(second.state(), CameraSessionState::Running);
+    assert_eq!(fake.active_captures().len(), 1);
+
+    assert!(fake.complete_next_start());
+    assert_eq!(first.state(), CameraSessionState::Idle);
+    assert_eq!(second.state(), CameraSessionState::Running);
+    assert_eq!(fake.active_captures().len(), 1);
+    assert_eq!(fake.active_captures()[0].device_id, "fake-back");
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(second_frames.load(Ordering::Relaxed), 1);
+    assert_eq!(first_frames.load(Ordering::Relaxed), 0);
+    assert_eq!(first_states.borrow().len(), 2);
+    assert!(first_errors.borrow().is_empty());
+
+    block_on_ready(second.stop()).unwrap();
+
+    fake.set_defer_starts(true);
+    abandon_pending_start(&first);
+
+    fake.set_defer_starts(false);
+    block_on_ready(first.start()).unwrap();
+    assert_eq!(first.state(), CameraSessionState::Running);
+    let states_before_late_self = first_states.borrow().len();
+
+    assert!(fake.complete_next_start());
+    assert_eq!(first.state(), CameraSessionState::Running);
+    assert_eq!(fake.active_captures().len(), 1);
+    assert_eq!(first_states.borrow().len(), states_before_late_self);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(first_frames.load(Ordering::Relaxed), 1);
+    assert!(first_errors.borrow().is_empty());
+
+    block_on_ready(first.stop()).unwrap();
+
+    fake.set_defer_starts(true);
+    abandon_pending_start(&first);
+
+    fake.set_start_error(Some(CameraError::new(
+        CameraErrorKind::Io,
+        "stale start failure before acquisition",
+    )));
+    assert!(fake.complete_next_start());
+    assert_eq!(first.state(), CameraSessionState::Idle);
+    assert!(first_errors.borrow().is_empty());
+    assert!(fake.active_captures().is_empty());
+
+    fake.set_start_error(None);
+    abandon_pending_start(&first);
+
+    fake.set_defer_starts(false);
+    block_on_ready(second.start()).unwrap();
+    assert_eq!(second.state(), CameraSessionState::Running);
+
+    fake.set_start_error(Some(CameraError::new(
+        CameraErrorKind::Io,
+        "stale start failure after acquisition",
+    )));
+    assert!(fake.complete_next_start());
+    assert_eq!(first.state(), CameraSessionState::Idle);
+    assert_eq!(second.state(), CameraSessionState::Running);
+    assert_eq!(fake.active_captures().len(), 1);
+    assert!(first_errors.borrow().is_empty());
+
+    fake.set_start_error(None);
+    block_on_ready(second.stop()).unwrap();
+
+    fake.set_defer_starts(true);
+    abandon_pending_start(&first);
+
+    let back_device = fake
+        .devices()
+        .into_iter()
+        .find(|d| d.id == "fake-back")
+        .unwrap();
+    assert!(fake.unplug_device("fake-back"));
+    assert_eq!(first.state(), CameraSessionState::Idle);
+    assert!(first_errors.borrow().is_empty());
+    fake.plug_device(back_device.clone());
+    assert!(fake.complete_next_start());
+    assert_eq!(first.state(), CameraSessionState::Idle);
+    assert!(fake.active_captures().is_empty());
+
+    abandon_pending_start(&first);
+
+    fake.set_defer_starts(false);
+    block_on_ready(first.switch_device("fake-front")).unwrap();
+    block_on_ready(first.start()).unwrap();
+    assert_eq!(first.state(), CameraSessionState::Running);
+    assert_eq!(
+        first.device().as_ref().map(|d| d.id.as_str()),
+        Some("fake-front")
+    );
+    assert!(fake.unplug_device("fake-back"));
+    assert_eq!(first.state(), CameraSessionState::Running);
+    assert_eq!(
+        first.device().as_ref().map(|d| d.id.as_str()),
+        Some("fake-front")
+    );
+    assert!(first_errors.borrow().is_empty());
+    assert!(fake.complete_next_start());
+    assert_eq!(first.state(), CameraSessionState::Running);
+    assert_eq!(fake.active_captures().len(), 1);
+    assert_eq!(fake.active_captures()[0].device_id, "fake-front");
+    fake.plug_device(back_device);
+    block_on_ready(first.stop()).unwrap();
+
+    fake.set_authorization(Authorization::NotDetermined);
+    let auth_err = block_on_ready(first.start()).unwrap_err();
+    assert_eq!(auth_err.kind(), CameraErrorKind::NotDetermined);
+    assert_eq!(auth_err.code(), EACCES);
+    assert_eq!(fake.authorization_request_count(), 0);
+    assert_eq!(first.state(), CameraSessionState::Idle);
+    fake.set_authorization(Authorization::Granted);
+
+    fake.set_defer_starts(true);
+    abandon_pending_start(&first);
+    block_on_ready(first.close());
+    assert_eq!(first.state(), CameraSessionState::Closed);
+    let states_at_close = first_states.borrow().len();
+    let errors_at_close = first_errors.borrow().len();
+
+    assert!(fake.complete_next_start());
+    assert_eq!(first.state(), CameraSessionState::Closed);
+    assert!(fake.active_captures().is_empty());
+    assert_eq!(first_states.borrow().len(), states_at_close);
+    assert_eq!(first_errors.borrow().len(), errors_at_close);
+
+    assert!(fake.unplug_device("fake-front"));
+    assert_eq!(first.state(), CameraSessionState::Closed);
+    assert_eq!(first_states.borrow().len(), states_at_close);
+    assert_eq!(first_errors.borrow().len(), errors_at_close);
+
+    block_on_ready(second.close());
+}
