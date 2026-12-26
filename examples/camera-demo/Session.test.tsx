@@ -507,3 +507,154 @@ test("CameraSession applies switchDevice accepted during a system interruption o
   await app.waitFor("text:action:resume:ok");
   expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(1);
 });
+
+test("CameraSession preserves controls snapshots and exact event counts across pause, resume, background restore, switch, hotplug, and stop", async () => {
+  const app = await open("./SessionHarness.tsx", { platform: "macos" });
+  await app.waitFor("text:action:ready");
+  await app.fake(FAKE, "setAuthorization", ["granted"]);
+
+  await app.press("id:start-btn");
+  await app.waitFor("text:action:start:ok");
+  await app.waitFor("text:controls-count:0");
+
+  await app.press("id:zoom-high-btn");
+  await app.waitFor("text:action:zoom-high:8");
+  await app.press("id:torch-level-btn");
+  await app.waitFor("text:action:torch-level:0.4");
+  await app.press("id:ev-high-btn");
+  await app.waitFor("text:action:ev-high:2");
+  await app.press("id:focus-at-btn");
+  await app.waitFor("text:action:focus-at:ok");
+  await app.press("id:focus-lock-btn");
+  await app.waitFor("text:action:focus-lock:ok");
+  await app.press("id:expose-at-btn");
+  await app.waitFor("text:action:expose-at:ok");
+  await app.press("id:expose-lock-btn");
+  await app.waitFor("text:action:expose-lock:ok");
+  await app.press("id:config-stab-btn");
+  await app.waitFor("text:action:config-stab-cinematic:ok");
+  await app.waitFor("text:controls-count:8");
+
+  await app.press("id:config-stab-btn");
+  await app.waitFor("text:action:config-stab-cinematic:ok");
+  await app.waitFor("text:controls-count:8");
+
+  await app.press("id:pause-btn");
+  await app.waitFor("text:action:pause:ok");
+  await app.waitFor("text:controls-count:8");
+  await app.waitFor(
+    "text:snap:state=paused|dev=fake-back|fmt=1920x1080@15-30|zoom=8|torch=on:0.4|ev=2|focus=locked@0.25,0.75|exp=locked@0.4,0.6|stab=cinematic",
+  );
+
+  await app.press("id:resume-btn");
+  await app.waitFor("text:action:resume:ok");
+  await app.waitFor("text:controls-count:8");
+
+  await app.setLifecycle("background");
+  await app.waitFor("text:interrupts:true:background");
+  await app.waitFor("text:controls-count:8");
+  expect(await app.fake(FAKE, "activeCaptures")).toEqual([]);
+
+  await app.setLifecycle("active");
+  await app.waitFor("text:interrupts:true:background,false:background");
+  await app.waitFor("text:controls-count:8");
+  expect(await app.fake(FAKE, "activeCaptures")).toEqual([
+    {
+      deviceId: "fake-back",
+      format: { width: 1920, height: 1080, minFps: 15, maxFps: 30 },
+      fps: 30,
+      paused: false,
+      zoom: 8,
+      torch: "on",
+      torchLevel: 0.4,
+      exposureBias: 2,
+      focusMode: "locked",
+      exposureMode: "locked",
+      focusPoint: { x: 0.25, y: 0.75 },
+      exposurePoint: { x: 0.4, y: 0.6 },
+      stabilization: "cinematic",
+      pixelFormat: null,
+    },
+  ]);
+
+  await app.press("id:switch-front-btn");
+  await app.waitFor("text:action:switch-front:ok");
+  await app.waitFor("text:controls-count:9");
+  await app.waitFor(
+    "text:snap:state=running|dev=fake-front|fmt=1280x720@15-30|zoom=2|torch=off:0|ev=2|focus=locked@none|exp=locked@0.4,0.6|stab=off",
+  );
+  expect(await app.fake(FAKE, "activeCaptures")).toEqual([
+    {
+      deviceId: "fake-front",
+      format: { width: 1280, height: 720, minFps: 15, maxFps: 30 },
+      fps: 30,
+      paused: false,
+      zoom: 2,
+      torch: "off",
+      torchLevel: 0,
+      exposureBias: 2,
+      focusMode: "locked",
+      exposureMode: "locked",
+      focusPoint: null,
+      exposurePoint: { x: 0.4, y: 0.6 },
+      stabilization: "off",
+      pixelFormat: null,
+    },
+  ]);
+
+  await app.fake(FAKE, "plugDevice", [
+    {
+      id: "fake-front",
+      label: "Bare Front",
+      facing: "front",
+      lens: "wide",
+      isDefault: false,
+      hasTorch: false,
+      supportsTorchLevel: false,
+      minZoom: 1,
+      maxZoom: 2,
+      opticalZoomSwitchFactors: [],
+      supportsFocusPoint: false,
+      supportsExposurePoint: false,
+      exposureBiasRange: null,
+      supportsStabilization: false,
+      formats: [{ width: 1280, height: 720, minFps: 15, maxFps: 30 }],
+    },
+  ]);
+  await app.waitFor("text:controls-count:10");
+  await app.waitFor(
+    "text:snap:state=running|dev=fake-front|fmt=1280x720@15-30|zoom=2|torch=off:0|ev=0|focus=locked@none|exp=locked@none|stab=off",
+  );
+
+  await app.fake(FAKE, "plugDevice", [
+    {
+      id: "fake-front",
+      label: "Bare Front Renamed",
+      facing: "front",
+      lens: "wide",
+      isDefault: false,
+      hasTorch: false,
+      supportsTorchLevel: false,
+      minZoom: 1,
+      maxZoom: 2,
+      opticalZoomSwitchFactors: [],
+      supportsFocusPoint: false,
+      supportsExposurePoint: false,
+      exposureBiasRange: null,
+      supportsStabilization: false,
+      formats: [{ width: 1280, height: 720, minFps: 15, maxFps: 30 }],
+    },
+  ]);
+  await app.waitFor("text:controls-count:10");
+
+  await app.press("id:stop-btn");
+  await app.waitFor("text:action:stop:ok");
+  await app.waitFor("text:controls-count:11");
+  await app.waitFor(
+    "text:snap:state=idle|dev=none|fmt=none|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
+  );
+
+  await app.press("id:stop-btn");
+  await app.waitFor("text:action:stop:ok");
+  await app.waitFor("text:controls-count:11");
+});

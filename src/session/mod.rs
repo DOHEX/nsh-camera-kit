@@ -1,4 +1,5 @@
 mod consumers;
+mod controls;
 pub(crate) mod js;
 mod lease;
 mod ownership;
@@ -17,6 +18,7 @@ use nsh_core::prelude::{effect, lifecycle, spawn, untracked};
 
 use self::consumers::FrameConsumers;
 pub use self::consumers::{FrameConsumerOptions, FrameSubscription};
+use self::controls::{ControlCommand, ControlState, requested_stabilization, restore_to_capture};
 use self::ownership::{
     CaptureAttempt, CaptureIdentity, CaptureOwnership, DeviceWatch, ReleasedCapture, StagedCapture,
 };
@@ -152,51 +154,6 @@ fn settle_waiters(waiters: Vec<PendingSwitchWaiter>, result: Result<(), CameraEr
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum ControlDomain {
-    Zoom,
-    Torch,
-    ExposureBias,
-    Focus,
-    Exposure,
-}
-
-#[derive(Debug, Default)]
-struct ControlSeqs {
-    next: u64,
-    zoom: u64,
-    torch: u64,
-    exposure_bias: u64,
-    focus: u64,
-    exposure: u64,
-}
-
-impl ControlSeqs {
-    fn issue(&mut self) -> u64 {
-        self.next = self.next.wrapping_add(1);
-        self.next
-    }
-
-    fn slot_mut(&mut self, domain: ControlDomain) -> &mut u64 {
-        match domain {
-            ControlDomain::Zoom => &mut self.zoom,
-            ControlDomain::Torch => &mut self.torch,
-            ControlDomain::ExposureBias => &mut self.exposure_bias,
-            ControlDomain::Focus => &mut self.focus,
-            ControlDomain::Exposure => &mut self.exposure,
-        }
-    }
-
-    fn try_commit(&mut self, domain: ControlDomain, seq: u64) -> bool {
-        let slot = self.slot_mut(domain);
-        if seq < *slot {
-            return false;
-        }
-        *slot = seq;
-        true
-    }
-}
-
 struct DisposeOwnerGuard {
     owner: Owner,
     engine: EngineId,
@@ -214,11 +171,10 @@ struct SessionData {
     config: CameraSessionConfig,
     state: CameraSessionState,
     generation: u64,
-    control_seqs: ControlSeqs,
     active: Option<ResolvedCaptureConfig>,
     preview_rotation: Rotation,
     last_preview_snapshot: PreviewSnapshot,
-    controls: CameraControlsEvent,
+    controls: ControlState,
     ownership: CaptureOwnership,
     hardware_paused: HardwarePauseState,
     pending_pause: Option<PendingPause>,
@@ -239,11 +195,10 @@ impl SessionData {
             config,
             state: CameraSessionState::Idle,
             generation: 0,
-            control_seqs: ControlSeqs::default(),
             active: None,
             preview_rotation: Rotation::Upright,
             last_preview_snapshot: PreviewSnapshot::default(),
-            controls: CameraControlsEvent::default(),
+            controls: ControlState::new(),
             ownership: CaptureOwnership::new(),
             hardware_paused: HardwarePauseState::Known(false),
             pending_pause: None,
@@ -300,7 +255,7 @@ impl SessionData {
         let output = update(&mut self.ownership);
         let epoch_changed = self.ownership.capture_epoch() != previous_epoch;
         if epoch_changed {
-            self.control_seqs = ControlSeqs::default();
+            self.controls.reset_ordering();
         }
         if always_reset_paused || epoch_changed {
             self.hardware_paused = HardwarePauseState::Known(false);
@@ -364,22 +319,12 @@ impl SessionData {
             .map_or(fallback, |pending| pending.target_state)
     }
 
-    fn update_controls(
-        &mut self,
-        update: impl FnOnce(&mut CameraControlsEvent),
-    ) -> Option<CameraControlsEvent> {
-        let previous = self.controls;
-        update(&mut self.controls);
-        (self.controls != previous).then_some(self.controls)
-    }
-
     fn clear_active_hardware(&mut self) -> (ReleasedHardware, Option<CameraControlsEvent>) {
         self.active = None;
         self.preview_rotation = Rotation::Upright;
         self.interruption = None;
         self.pending_startup_interruption = None;
-        let controls_reset =
-            self.update_controls(|controls| *controls = CameraControlsEvent::default());
+        let controls_reset = self.controls.reset();
         let capture = self.release_all_ownership();
         let released = self.release_hardware(capture);
         (released, controls_reset)
@@ -826,81 +771,6 @@ fn drive_background_future(future: impl std::future::Future<Output = ()> + Send 
         });
 }
 
-fn validate_normalized_point(x: f64, y: f64) -> Result<NormalizedPoint, CameraError> {
-    if !x.is_finite() || !y.is_finite() || !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
-        return Err(CameraError::new(
-            CameraErrorKind::InvalidArgument,
-            format!("normalized coordinates ({x}, {y}) must be finite and within [0.0, 1.0]"),
-        ));
-    }
-    Ok(NormalizedPoint::new(x, y))
-}
-
-fn requested_stabilization(
-    device: &CameraDevice,
-    config: &CameraSessionConfig,
-) -> StabilizationMode {
-    if device.supports_stabilization {
-        config.stabilization.unwrap_or(StabilizationMode::Off)
-    } else {
-        StabilizationMode::Off
-    }
-}
-
-async fn apply_controls_to_capture(
-    capture: &Arc<dyn CaptureHandle>,
-    device: &CameraDevice,
-    mut controls: CameraControlsEvent,
-) -> Result<CameraControlsEvent, CameraError> {
-    controls.clamp_for_device(device);
-    controls.stabilization = if device.supports_stabilization {
-        capture.effective_stabilization()
-    } else {
-        StabilizationMode::Off
-    };
-
-    let applied_zoom = capture.set_zoom(controls.zoom).await?;
-    controls.zoom =
-        CameraControlsEvent::clamp_ordered(applied_zoom, device.min_zoom, device.max_zoom);
-
-    if device.has_torch && controls.torch == TorchMode::On {
-        if device.supports_torch_level && (controls.torch_level - 1.0).abs() > f64::EPSILON {
-            let applied = capture.set_torch_level(controls.torch_level).await?;
-            controls.set_torch_level_state(applied);
-        } else {
-            capture.set_torch(TorchMode::On).await?;
-            controls.set_torch_state(TorchMode::On);
-        }
-    }
-
-    if let Some(range) = device.exposure_bias_range
-        && controls.exposure_bias != 0.0
-    {
-        let applied = capture.set_exposure_bias(controls.exposure_bias).await?;
-        controls.exposure_bias = CameraControlsEvent::clamp_ordered(applied, range.min, range.max);
-    }
-
-    if device.supports_focus_point
-        && let Some(point) = controls.focus_point
-    {
-        capture.focus_at(point).await?;
-    }
-    if controls.focus_mode == FocusMode::Locked {
-        capture.set_focus_mode(FocusMode::Locked).await?;
-    }
-
-    if device.supports_exposure_point
-        && let Some(point) = controls.exposure_point
-    {
-        capture.expose_at(point).await?;
-    }
-    if controls.exposure_mode == ExposureMode::Locked {
-        capture.set_exposure_mode(ExposureMode::Locked).await?;
-    }
-
-    Ok(controls)
-}
-
 /// Stateful owner of a configured or running camera capture pipeline.
 ///
 /// `CameraSession` owns the selected [`CameraDevice`], [`CameraFormat`], lifecycle transitions,
@@ -1060,85 +930,61 @@ impl CameraSession {
 
     /// Returns the current zoom factor snapshot.
     pub fn zoom(&self) -> f64 {
-        self.inner.lock_data().controls.zoom
+        self.inner.lock_data().controls.snapshot().zoom
     }
 
     /// Returns the current [`TorchMode`] snapshot.
     pub fn torch(&self) -> TorchMode {
-        self.inner.lock_data().controls.torch
+        self.inner.lock_data().controls.snapshot().torch
     }
 
     /// Returns the current normalized torch intensity level snapshot in `[0.0, 1.0]`.
     pub fn torch_level(&self) -> f64 {
-        self.inner.lock_data().controls.torch_level
+        self.inner.lock_data().controls.snapshot().torch_level
     }
 
     /// Returns the current exposure bias snapshot in EV stops.
     pub fn exposure_bias(&self) -> f64 {
-        self.inner.lock_data().controls.exposure_bias
+        self.inner.lock_data().controls.snapshot().exposure_bias
     }
 
     /// Returns the current [`FocusMode`] snapshot.
     pub fn focus_mode(&self) -> FocusMode {
-        self.inner.lock_data().controls.focus_mode
+        self.inner.lock_data().controls.snapshot().focus_mode
     }
 
     /// Returns the current [`ExposureMode`] snapshot.
     pub fn exposure_mode(&self) -> ExposureMode {
-        self.inner.lock_data().controls.exposure_mode
+        self.inner.lock_data().controls.snapshot().exposure_mode
     }
 
     /// Returns the current normalized focus point-of-interest snapshot, if set.
     pub fn focus_point(&self) -> Option<NormalizedPoint> {
-        self.inner.lock_data().controls.focus_point
+        self.inner.lock_data().controls.snapshot().focus_point
     }
 
     /// Returns the current normalized exposure point-of-interest snapshot, if set.
     pub fn exposure_point(&self) -> Option<NormalizedPoint> {
-        self.inner.lock_data().controls.exposure_point
+        self.inner.lock_data().controls.snapshot().exposure_point
     }
 
     /// Returns the effective [`StabilizationMode`] snapshot.
     pub fn stabilization(&self) -> StabilizationMode {
-        self.inner.lock_data().controls.stabilization
+        self.inner.lock_data().controls.snapshot().stabilization
     }
 
     /// Clamps `zoom` to the active [`CameraDevice`]'s `[min_zoom, max_zoom]` bounds, applies it
     /// to capture hardware, and returns the applied zoom factor.
     pub async fn set_zoom(&self, zoom: f64) -> Result<f64, CameraError> {
-        if !zoom.is_finite() {
-            return Err(CameraError::new(
-                CameraErrorKind::InvalidArgument,
-                "zoom factor must be a finite number",
-            ));
-        }
-        let (epoch, seq, capture, device) =
-            self.active_control_target(ControlDomain::Zoom, "set zoom")?;
-        let clamped = CameraControlsEvent::clamp_ordered(zoom, device.min_zoom, device.max_zoom);
-        let applied = capture.set_zoom(clamped).await?;
-        let applied = CameraControlsEvent::clamp_ordered(applied, device.min_zoom, device.max_zoom);
-        self.commit_control_update(epoch, ControlDomain::Zoom, seq, |controls| {
-            controls.zoom = applied;
-        })?;
-        Ok(applied)
+        self.execute_scalar_control(ControlCommand::Zoom(zoom))
+            .await
     }
 
     /// Sets the active [`CameraDevice`]'s torch mode.
     ///
     /// Fails with [`crate::ERR_UNSUPPORTED`] when the active device reports `has_torch == false`.
     pub async fn set_torch(&self, mode: TorchMode) -> Result<(), CameraError> {
-        let (epoch, seq, capture, device) =
-            self.active_control_target(ControlDomain::Torch, "set torch")?;
-        if !device.has_torch {
-            return Err(CameraError::new(
-                CameraErrorKind::Unsupported,
-                format!("camera device `{}` does not have a torch", device.id),
-            ));
-        }
-        capture.set_torch(mode).await?;
-        self.commit_control_update(epoch, ControlDomain::Torch, seq, |controls| {
-            controls.set_torch_state(mode);
-        })
+        self.execute_unit_control(ControlCommand::Torch(mode)).await
     }
 
     /// Clamps `level` to `[0.0, 1.0]`, applies the variable torch intensity level, and returns the
@@ -1148,49 +994,20 @@ impl CameraSession {
     /// [`TorchMode::On`]. Fails with [`crate::ERR_UNSUPPORTED`] when `has_torch` or
     /// `supports_torch_level` is `false`.
     pub async fn set_torch_level(&self, level: f64) -> Result<f64, CameraError> {
-        if !level.is_finite() {
-            return Err(CameraError::new(
-                CameraErrorKind::InvalidArgument,
-                "torch level must be a finite number",
-            ));
-        }
-        let (epoch, seq, capture, device) =
-            self.active_control_target(ControlDomain::Torch, "set torch level")?;
-        if !device.has_torch || !device.supports_torch_level {
-            return Err(CameraError::new(
-                CameraErrorKind::Unsupported,
-                format!(
-                    "camera device `{}` does not support variable torch level",
-                    device.id
-                ),
-            ));
-        }
-        let clamped = level.clamp(0.0, 1.0);
-        let applied = capture.set_torch_level(clamped).await?.clamp(0.0, 1.0);
-        self.commit_control_update(epoch, ControlDomain::Torch, seq, |controls| {
-            controls.set_torch_level_state(applied);
-        })?;
-        Ok(applied)
+        self.execute_scalar_control(ControlCommand::TorchLevel(level))
+            .await
     }
 
     /// Sets the active [`CameraDevice`]'s focus mode (`continuousAuto` or `locked`).
     pub async fn set_focus_mode(&self, mode: FocusMode) -> Result<(), CameraError> {
-        let (epoch, seq, capture, _) =
-            self.active_control_target(ControlDomain::Focus, "set focus mode")?;
-        capture.set_focus_mode(mode).await?;
-        self.commit_control_update(epoch, ControlDomain::Focus, seq, |controls| {
-            controls.set_focus_mode_state(mode);
-        })
+        self.execute_unit_control(ControlCommand::FocusMode(mode))
+            .await
     }
 
     /// Sets the active [`CameraDevice`]'s exposure mode (`continuousAuto` or `locked`).
     pub async fn set_exposure_mode(&self, mode: ExposureMode) -> Result<(), CameraError> {
-        let (epoch, seq, capture, _) =
-            self.active_control_target(ControlDomain::Exposure, "set exposure mode")?;
-        capture.set_exposure_mode(mode).await?;
-        self.commit_control_update(epoch, ControlDomain::Exposure, seq, |controls| {
-            controls.set_exposure_mode_state(mode);
-        })
+        self.execute_unit_control(ControlCommand::ExposureMode(mode))
+            .await
     }
 
     /// Sets a normalized point-of-interest for focus with `x` and `y` in `[0.0, 1.0]`.
@@ -1199,22 +1016,8 @@ impl CameraSession {
     /// fails with [`crate::ERR_UNSUPPORTED`] when the active device reports
     /// `supports_focus_point == false`. Never starts an automatic focus reset timer.
     pub async fn focus_at(&self, x: f64, y: f64) -> Result<(), CameraError> {
-        let point = validate_normalized_point(x, y)?;
-        let (epoch, seq, capture, device) =
-            self.active_control_target(ControlDomain::Focus, "set focus point")?;
-        if !device.supports_focus_point {
-            return Err(CameraError::new(
-                CameraErrorKind::Unsupported,
-                format!(
-                    "camera device `{}` does not support point-of-interest focus",
-                    device.id
-                ),
-            ));
-        }
-        capture.focus_at(point).await?;
-        self.commit_control_update(epoch, ControlDomain::Focus, seq, |controls| {
-            controls.focus_point = Some(point);
-        })
+        self.execute_unit_control(ControlCommand::FocusPoint { x, y })
+            .await
     }
 
     /// Sets a normalized point-of-interest for exposure with `x` and `y` in `[0.0, 1.0]`.
@@ -1223,22 +1026,8 @@ impl CameraSession {
     /// fails with [`crate::ERR_UNSUPPORTED`] when the active device reports
     /// `supports_exposure_point == false`. Never starts an automatic exposure reset timer.
     pub async fn expose_at(&self, x: f64, y: f64) -> Result<(), CameraError> {
-        let point = validate_normalized_point(x, y)?;
-        let (epoch, seq, capture, device) =
-            self.active_control_target(ControlDomain::Exposure, "set exposure point")?;
-        if !device.supports_exposure_point {
-            return Err(CameraError::new(
-                CameraErrorKind::Unsupported,
-                format!(
-                    "camera device `{}` does not support point-of-interest exposure",
-                    device.id
-                ),
-            ));
-        }
-        capture.expose_at(point).await?;
-        self.commit_control_update(epoch, ControlDomain::Exposure, seq, |controls| {
-            controls.exposure_point = Some(point);
-        })
+        self.execute_unit_control(ControlCommand::ExposurePoint { x, y })
+            .await
     }
 
     /// Clamps `ev` to the active [`CameraDevice`]'s `exposure_bias_range`, applies it to capture
@@ -1246,87 +1035,76 @@ impl CameraSession {
     ///
     /// Fails with [`crate::ERR_UNSUPPORTED`] when the active device exposes no `exposure_bias_range`.
     pub async fn set_exposure_bias(&self, ev: f64) -> Result<f64, CameraError> {
-        if !ev.is_finite() {
-            return Err(CameraError::new(
-                CameraErrorKind::InvalidArgument,
-                "exposure bias must be a finite number",
-            ));
-        }
-        let (epoch, seq, capture, device) =
-            self.active_control_target(ControlDomain::ExposureBias, "set exposure bias")?;
-        let Some(range) = device.exposure_bias_range else {
-            return Err(CameraError::new(
-                CameraErrorKind::Unsupported,
-                format!(
-                    "camera device `{}` does not support exposure bias",
-                    device.id
-                ),
-            ));
-        };
-        let clamped = CameraControlsEvent::clamp_ordered(ev, range.min, range.max);
-        let applied = capture.set_exposure_bias(clamped).await?;
-        let applied = CameraControlsEvent::clamp_ordered(applied, range.min, range.max);
-        self.commit_control_update(epoch, ControlDomain::ExposureBias, seq, |controls| {
-            controls.exposure_bias = applied;
-        })?;
-        Ok(applied)
+        self.execute_scalar_control(ControlCommand::ExposureBias(ev))
+            .await
     }
 
-    fn active_control_target(
+    async fn execute_unit_control(&self, command: ControlCommand) -> Result<(), CameraError> {
+        self.execute_control_command(command).await.map(|_| ())
+    }
+
+    async fn execute_scalar_control(&self, command: ControlCommand) -> Result<f64, CameraError> {
+        self.execute_control_command(command)
+            .await?
+            .ok_or_else(|| CameraError::new(CameraErrorKind::Io, "missing scalar control result"))
+    }
+
+    async fn execute_control_command(
         &self,
-        _domain: ControlDomain,
-        action: &str,
-    ) -> Result<(u64, u64, Arc<dyn CaptureHandle>, CameraDevice), CameraError> {
-        let mut data = self.inner.lock_data();
-        match data.state {
-            CameraSessionState::Closed => Err(closed_error()),
-            CameraSessionState::Running | CameraSessionState::Paused => {
-                let (Some(capture), Some(device)) = (
-                    data.ownership.active_capture(),
-                    data.active.as_ref().map(|active| active.device.clone()),
-                ) else {
+        command: ControlCommand,
+    ) -> Result<Option<f64>, CameraError> {
+        let validated = command.validate_input()?;
+        let (ticket, capture, device, prepared) = {
+            let mut data = self.inner.lock_data();
+            match data.state {
+                CameraSessionState::Closed => return Err(closed_error()),
+                CameraSessionState::Running | CameraSessionState::Paused => {
+                    let (Some(capture), Some(device)) = (
+                        data.ownership.active_capture(),
+                        data.active.as_ref().map(|active| active.device.clone()),
+                    ) else {
+                        return Err(CameraError::new(
+                            CameraErrorKind::Io,
+                            "camera session has no active capture handle",
+                        ));
+                    };
+                    let prepared = validated.prepare(&device)?;
+                    let epoch = data.ownership.capture_epoch();
+                    let ticket = data.controls.issue(epoch, command.domain());
+                    (ticket, capture, device, prepared)
+                }
+                state => {
                     return Err(CameraError::new(
                         CameraErrorKind::Io,
-                        "camera session has no active capture handle",
+                        format!(
+                            "cannot {} while camera session is {state:?}",
+                            command.action()
+                        ),
                     ));
-                };
-                let epoch = data.ownership.capture_epoch();
-                let seq = data.control_seqs.issue();
-                Ok((epoch, seq, capture, device))
+                }
             }
-            state => Err(CameraError::new(
-                CameraErrorKind::Io,
-                format!("cannot {action} while camera session is {state:?}"),
-            )),
-        }
-    }
-
-    fn commit_control_update(
-        &self,
-        expected_epoch: u64,
-        domain: ControlDomain,
-        seq: u64,
-        update: impl FnOnce(&mut CameraControlsEvent),
-    ) -> Result<(), CameraError> {
-        let notification = {
+        };
+        let applied = prepared.execute(&capture, &device).await?;
+        let (applied_value, notification) = {
             let mut data = self.inner.lock_data();
+            let data = &mut *data;
             if data.state == CameraSessionState::Closed {
                 return Err(closed_error());
             }
-            if data.ownership.capture_epoch() != expected_epoch {
-                return Err(superseded_error());
-            }
-            if !data.control_seqs.try_commit(domain, seq) {
-                None
-            } else {
-                update(&mut data.controls);
-                Some((data.controls, data.snapshot_observers()))
-            }
+            let current_epoch = data.ownership.capture_epoch();
+            let active_device = data.active.as_ref().map(|active| &active.device);
+            let outcome =
+                data.controls
+                    .commit_reply(current_epoch, ticket, applied, active_device)?;
+            let notification = outcome
+                .event
+                .map(|event| (event, data.snapshot_observers()));
+            (outcome.applied_value, notification)
         };
         if let Some((event, observers)) = notification {
             emit_to(&observers, CameraSessionEvent::Controls(event));
         }
-        Ok(())
+        Ok(applied_value)
     }
 
     /// Starts hardware capture asynchronously without ever prompting for camera authorization.
@@ -1756,14 +1534,9 @@ impl CameraSession {
                     return Err(superseded_error());
                 }
                 data.config = config;
-                let controls_event = data.update_controls(|controls| {
-                    controls.clamp_for_device(&resolved.device);
-                    controls.stabilization = if resolved.device.supports_stabilization {
-                        effective_stab
-                    } else {
-                        StabilizationMode::Off
-                    };
-                });
+                let controls_event = data
+                    .controls
+                    .apply_reconfigured(&resolved.device, effective_stab);
                 data.active = Some(resolved);
                 let preview = data.take_preview_notification();
                 (controls_event, preview, data.snapshot_observers())
@@ -2471,7 +2244,7 @@ impl CameraSession {
                 target_state
             };
             data.state = final_state;
-            let controls_event = data.update_controls(|controls| *controls = applied_controls);
+            let controls_event = data.controls.replace_snapshot(applied_controls);
             data.active = Some(resolved);
             data.preview_rotation = preview_rotation;
             data.interruption =
@@ -2528,10 +2301,9 @@ impl CameraSession {
             let already_bg_interrupted = previous == CameraSessionState::Interrupted
                 && data.interruption.is_some_and(|i| i.from_background);
             data.state = CameraSessionState::Interrupted;
-            let controls_event = data.update_controls(|controls| {
-                controls.clamp_for_device(&resolved.device);
-                controls.stabilization = requested_stab;
-            });
+            let controls_event = data
+                .controls
+                .apply_reconfigured(&resolved.device, requested_stab);
             data.active = Some(resolved);
             let preview = data.take_preview_notification();
             let previous_released = data.watch_only(watch);
@@ -2614,13 +2386,11 @@ impl CameraSession {
             if data.generation != my_gen || data.state == CameraSessionState::Closed {
                 return Err(superseded_error());
             }
-            data.controls
+            data.controls.snapshot()
         };
 
         let applied_controls =
-            match apply_controls_to_capture(capture.handle(), &resolved.device, desired_controls)
-                .await
-            {
+            match restore_to_capture(capture.handle(), &resolved.device, desired_controls).await {
                 Ok(controls) => controls,
                 Err(error) => {
                     drop(capture);
@@ -2751,8 +2521,7 @@ impl CameraSession {
                     };
                     let pending_switch = data.pending_switch.take();
                     data.config = next_config;
-                    let controls_event =
-                        data.update_controls(|controls| *controls = applied_controls);
+                    let controls_event = data.controls.replace_snapshot(applied_controls);
                     data.active = Some(resolved);
                     data.preview_rotation = preview_rotation;
                     let previous_state = data.state;
@@ -3021,7 +2790,7 @@ fn handle_hotplug_update(
                 && active.device.id == watched_id
             {
                 active.device = updated.clone();
-                data.update_controls(|controls| controls.clamp_for_device(updated))
+                data.controls.clamp_for_device(updated)
             } else {
                 None
             };

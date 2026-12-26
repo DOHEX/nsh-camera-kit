@@ -3025,3 +3025,202 @@ fn cancelling_interrupted_recovery_releases_staged_lease_and_returns_to_idle() {
 
     block_on_ready(session.close());
 }
+
+#[test]
+fn controls_event_counts_and_snapshots_across_pause_resume_configure_switch_hotplug_and_stop() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let controls: Rc<RefCell<Vec<CameraControlsEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let controls_sink = controls.clone();
+    let _sub = session.on_controls(move |ev| controls_sink.borrow_mut().push(ev));
+
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(controls.borrow().len(), 0);
+    block_on_ready(session.stop()).unwrap();
+    assert_eq!(controls.borrow().len(), 0);
+
+    let tele_device = CameraDevice::new("tele-cam", "Tele", CameraFacing::Back, Lens::Telephoto)
+        .with_zoom_range(2.0, 10.0)
+        .with_torch(true)
+        .with_torch_level(true)
+        .with_focus_point(true)
+        .with_exposure_point(true)
+        .with_exposure_bias_range(Some(ExposureBiasRange::new(-3.0, 3.0)))
+        .with_stabilization(true)
+        .with_formats(vec![CameraFormat::new(1920, 1080, 15.0, 30.0)]);
+    let limited_device =
+        CameraDevice::new("limited-cam", "Limited", CameraFacing::Front, Lens::Wide)
+            .with_zoom_range(1.0, 4.0)
+            .with_torch(false)
+            .with_torch_level(false)
+            .with_focus_point(false)
+            .with_exposure_point(true)
+            .with_exposure_bias_range(Some(ExposureBiasRange::new(-1.0, 1.0)))
+            .with_stabilization(false)
+            .with_formats(vec![CameraFormat::new(1280, 720, 15.0, 30.0)]);
+    let minimal_device =
+        CameraDevice::new("minimal-cam", "Minimal", CameraFacing::Front, Lens::Wide)
+            .with_zoom_range(1.0, 2.0)
+            .with_torch(false)
+            .with_torch_level(false)
+            .with_focus_point(false)
+            .with_exposure_point(false)
+            .with_exposure_bias_range(None)
+            .with_stabilization(false)
+            .with_formats(vec![CameraFormat::new(1280, 720, 15.0, 30.0)]);
+    fake.plug_device(tele_device);
+    fake.plug_device(limited_device);
+    fake.plug_device(minimal_device);
+
+    block_on_ready(
+        session.configure(
+            CameraSessionConfig::new()
+                .with_device_id("tele-cam")
+                .with_stabilization(StabilizationMode::Cinematic),
+        ),
+    )
+    .unwrap();
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(controls.borrow().len(), 1);
+    assert_eq!(session.zoom(), 2.0);
+    assert_eq!(session.stabilization(), StabilizationMode::Cinematic);
+    assert_eq!(fake.active_captures()[0].zoom, 2.0);
+    assert_eq!(
+        fake.active_captures()[0].stabilization,
+        StabilizationMode::Cinematic
+    );
+
+    assert_eq!(block_on_ready(session.set_zoom(6.0)).unwrap(), 6.0);
+    assert_eq!(block_on_ready(session.set_torch_level(0.5)).unwrap(), 0.5);
+    assert_eq!(block_on_ready(session.set_exposure_bias(2.5)).unwrap(), 2.5);
+    block_on_ready(session.focus_at(0.2, 0.8)).unwrap();
+    block_on_ready(session.set_focus_mode(FocusMode::Locked)).unwrap();
+    block_on_ready(session.expose_at(0.3, 0.7)).unwrap();
+    block_on_ready(session.set_exposure_mode(ExposureMode::Locked)).unwrap();
+    assert_eq!(controls.borrow().len(), 8);
+
+    block_on_ready(session.pause()).unwrap();
+    assert_eq!(controls.borrow().len(), 8);
+    assert_eq!(session.zoom(), 6.0);
+    assert_eq!(session.torch(), TorchMode::On);
+    assert_eq!(session.torch_level(), 0.5);
+    assert_eq!(session.exposure_bias(), 2.5);
+    assert_eq!(session.stabilization(), StabilizationMode::Cinematic);
+
+    assert_eq!(block_on_ready(session.set_zoom(7.0)).unwrap(), 7.0);
+    assert_eq!(controls.borrow().len(), 9);
+    block_on_ready(session.resume()).unwrap();
+    assert_eq!(controls.borrow().len(), 9);
+    assert_eq!(session.zoom(), 7.0);
+    assert_eq!(fake.active_captures()[0].zoom, 7.0);
+
+    block_on_ready(
+        session.configure(
+            CameraSessionConfig::new()
+                .with_device_id("tele-cam")
+                .with_stabilization(StabilizationMode::Cinematic),
+        ),
+    )
+    .unwrap();
+    assert_eq!(controls.borrow().len(), 9);
+
+    block_on_ready(
+        session.configure(
+            CameraSessionConfig::new()
+                .with_device_id("tele-cam")
+                .with_stabilization(StabilizationMode::Standard),
+        ),
+    )
+    .unwrap();
+    assert_eq!(controls.borrow().len(), 10);
+    assert_eq!(session.stabilization(), StabilizationMode::Standard);
+    assert_eq!(
+        fake.active_captures()[0].stabilization,
+        StabilizationMode::Standard
+    );
+
+    block_on_ready(session.switch_device("limited-cam")).unwrap();
+    assert_eq!(controls.borrow().len(), 11);
+    assert_eq!(session.zoom(), 4.0);
+    assert_eq!(session.torch(), TorchMode::Off);
+    assert_eq!(session.torch_level(), 0.0);
+    assert_eq!(session.exposure_bias(), 1.0);
+    assert_eq!(session.focus_point(), None);
+    assert_eq!(session.focus_mode(), FocusMode::Locked);
+    assert_eq!(
+        session.exposure_point(),
+        Some(NormalizedPoint::new(0.3, 0.7))
+    );
+    assert_eq!(session.exposure_mode(), ExposureMode::Locked);
+    assert_eq!(session.stabilization(), StabilizationMode::Off);
+    assert_eq!(fake.active_captures()[0].zoom, 4.0);
+    assert_eq!(fake.active_captures()[0].exposure_bias, 1.0);
+    assert_eq!(
+        fake.active_captures()[0].stabilization,
+        StabilizationMode::Off
+    );
+
+    block_on_ready(session.switch_device("limited-cam")).unwrap();
+    assert_eq!(controls.borrow().len(), 11);
+
+    let same_caps_rename = CameraDevice::new(
+        "limited-cam",
+        "Limited Renamed",
+        CameraFacing::Front,
+        Lens::Wide,
+    )
+    .with_zoom_range(1.0, 4.0)
+    .with_torch(false)
+    .with_torch_level(false)
+    .with_focus_point(false)
+    .with_exposure_point(true)
+    .with_exposure_bias_range(Some(ExposureBiasRange::new(-1.0, 1.0)))
+    .with_stabilization(false)
+    .with_formats(vec![CameraFormat::new(1280, 720, 15.0, 30.0)]);
+    fake.plug_device(same_caps_rename);
+    assert_eq!(controls.borrow().len(), 11);
+
+    let reduced_limited = CameraDevice::new(
+        "limited-cam",
+        "Limited Reduced",
+        CameraFacing::Front,
+        Lens::Wide,
+    )
+    .with_zoom_range(1.0, 2.0)
+    .with_torch(false)
+    .with_torch_level(false)
+    .with_focus_point(false)
+    .with_exposure_point(false)
+    .with_exposure_bias_range(None)
+    .with_stabilization(false)
+    .with_formats(vec![CameraFormat::new(1280, 720, 15.0, 30.0)]);
+    fake.plug_device(reduced_limited);
+    assert_eq!(controls.borrow().len(), 12);
+    assert_eq!(session.zoom(), 2.0);
+    assert_eq!(session.exposure_bias(), 0.0);
+    assert_eq!(session.exposure_point(), None);
+
+    block_on_ready(session.switch_device("minimal-cam")).unwrap();
+    assert_eq!(controls.borrow().len(), 12);
+
+    block_on_ready(session.stop()).unwrap();
+    assert_eq!(controls.borrow().len(), 13);
+    let reset = *controls.borrow().last().unwrap();
+    assert_eq!(reset.zoom, 1.0);
+    assert_eq!(reset.torch, TorchMode::Off);
+    assert_eq!(reset.torch_level, 0.0);
+    assert_eq!(reset.exposure_bias, 0.0);
+    assert_eq!(reset.focus_mode, FocusMode::ContinuousAuto);
+    assert_eq!(reset.exposure_mode, ExposureMode::ContinuousAuto);
+    assert_eq!(reset.focus_point, None);
+    assert_eq!(reset.exposure_point, None);
+    assert_eq!(reset.stabilization, StabilizationMode::Off);
+
+    block_on_ready(session.stop()).unwrap();
+    assert_eq!(controls.borrow().len(), 13);
+
+    block_on_ready(session.close());
+}
