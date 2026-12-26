@@ -63,13 +63,17 @@ impl AttachedPreviews {
         }
     }
 
-    pub(crate) fn attach(&self, attachment: PreviewAttachment) {
+    pub(crate) fn attach(&self, attachment: PreviewAttachment) -> bool {
         let mut previews = self
             .previews
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if previews.last() == Some(&attachment) {
+            return false;
+        }
         previews.retain(|entry| entry.view_id != attachment.view_id);
         previews.push(attachment);
+        true
     }
 
     pub(crate) fn update(&self, attachment: PreviewAttachment) -> bool {

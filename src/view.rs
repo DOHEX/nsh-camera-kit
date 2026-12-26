@@ -1,12 +1,8 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use nsh_core::JsonValue;
 use nsh_core::element::{native, to_json};
 use nsh_core::prelude::*;
 
 use crate::backend::{PreviewViewId, is_surface_supported};
-use crate::channel::EventChannel;
 use crate::geometry::{CameraViewFit, CameraViewMirror, ViewfinderGeometry};
 use crate::session::{CameraSession, PreviewSnapshot};
 
@@ -62,37 +58,21 @@ pub fn CameraView(props: CameraViewProps, cx: Scope<CameraViewEvent>) -> impl In
         let session = props.session.get();
         let initial_fit = untracked(|| props.fit.get());
         let initial_mirror = untracked(|| props.mirrored.get());
-        session.attach_preview(view_id, initial_fit, initial_mirror);
-
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let channel = Arc::new(EventChannel::new());
-        let observer_channel = channel.clone();
-        let (initial_snapshot, subscription) = session.subscribe_preview(Arc::new(move |snap| {
-            observer_channel.push(snap);
-        }));
-        let subscription = Arc::new(subscription);
+        let (initial_snapshot, updates, attachment) =
+            session.attach_preview(view_id, initial_fit, initial_mirror);
         untracked(|| preview.set(initial_snapshot));
 
-        let task_cancelled = cancelled.clone();
-        let task_channel = channel.clone();
-        let task_subscription = subscription.clone();
         spawn(async move {
-            while let Some(snapshot) = task_channel.next().await {
-                if task_cancelled.load(Ordering::Acquire) {
-                    break;
-                }
+            while let Some(snapshot) = updates.next().await {
                 if !preview.try_set(snapshot) {
                     break;
                 }
             }
-            task_subscription.cancel();
+            updates.close();
         });
 
         cleanup(move || {
-            cancelled.store(true, Ordering::Release);
-            channel.close();
-            subscription.cancel();
-            session.detach_preview(view_id);
+            attachment.detach();
         });
     });
 
@@ -103,15 +83,13 @@ pub fn CameraView(props: CameraViewProps, cx: Scope<CameraViewEvent>) -> impl In
         session.update_preview(view_id, fit, mirror);
     });
 
-    let effective_mirrored = computed(move || props.mirrored.get().resolve(preview.get().facing));
+    let effective_mirrored =
+        computed(move || preview.get().effective_mirrored(props.mirrored.get()));
 
     effect(move || {
-        let next = compute_geometry(
-            view_size.get(),
-            preview.get(),
-            props.fit.get(),
-            effective_mirrored.get(),
-        );
+        let next = preview
+            .get()
+            .geometry(view_size.get(), props.fit.get(), props.mirrored.get());
         let changed = last_geometry.with(|previous| {
             if *previous == next {
                 false
@@ -156,24 +134,4 @@ pub fn CameraView(props: CameraViewProps, cx: Scope<CameraViewEvent>) -> impl In
                 }),
         )
         .child(props.children)
-}
-
-fn compute_geometry(
-    view_size: Option<(f64, f64)>,
-    preview: PreviewSnapshot,
-    fit: CameraViewFit,
-    mirrored: bool,
-) -> Option<ViewfinderGeometry> {
-    let (view_width, view_height) = view_size?;
-    let format = preview.format?;
-    ViewfinderGeometry::new(
-        view_width,
-        view_height,
-        format.width,
-        format.height,
-        preview.rotation,
-        fit,
-        mirrored,
-    )
-    .ok()
 }
