@@ -164,6 +164,12 @@ function CameraViewHarness() {
         <Button testID="start-btn" onPress={() => runAction("start", () => session.start())}>
           <Text>Start</Text>
         </Button>
+        <Button testID="pause-btn" onPress={() => runAction("pause", () => session.pause())}>
+          <Text>Pause</Text>
+        </Button>
+        <Button testID="resume-btn" onPress={() => runAction("resume", () => session.resume())}>
+          <Text>Resume</Text>
+        </Button>
         <Button testID="stop-btn" onPress={() => runAction("stop", () => session.stop())}>
           <Text>Stop</Text>
         </Button>

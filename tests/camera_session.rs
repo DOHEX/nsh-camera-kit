@@ -4016,3 +4016,718 @@ fn deferred_pause_and_resume_with_coalescing_failure_cancellation_stop_close_and
         ]
     );
 }
+
+#[test]
+fn overlapping_switches_preserve_agreed_pause_target_and_settle_every_waiter_once() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let usb_format = CameraFormat::new(640, 480, 15.0, 30.0);
+    fake.plug_device(
+        CameraDevice::new("usb-cam", "USB Cam", CameraFacing::External, Lens::External)
+            .with_formats(vec![usb_format]),
+    );
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let probe = LifecycleProbe::attach(&session);
+    let pixels = [61u8; 16];
+    let frame = tiny_bgra_frame(&pixels);
+
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(probe.delivered(), 1);
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    fake.set_defer_starts(true);
+    let mut first_switch = Box::pin(session.switch_device("fake-front"));
+    assert!(matches!(first_switch.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(fake.pending_start_count(), 1);
+
+    let mut pause_a = Box::pin(session.pause());
+    let mut pause_b = Box::pin(session.pause());
+    assert!(matches!(pause_a.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(pause_b.as_mut().poll(&mut cx), Poll::Pending));
+
+    let mut second_switch = Box::pin(
+        session.configure(
+            CameraSessionConfig::new()
+                .with_device_id("usb-cam")
+                .with_format(usb_format),
+        ),
+    );
+    assert!(matches!(
+        second_switch.as_mut().poll(&mut cx),
+        Poll::Pending
+    ));
+    assert_eq!(fake.pending_start_count(), 2);
+
+    assert!(matches!(pause_a.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(pause_b.as_mut().poll(&mut cx), Poll::Pending));
+
+    assert!(fake.complete_next_start());
+    let first_result = match first_switch.as_mut().poll(&mut cx) {
+        Poll::Ready(result) => result,
+        Poll::Pending => panic!("superseded first switch should resolve once its start completes"),
+    };
+    assert_eq!(first_result.unwrap_err().code(), EIO);
+    assert_eq!(fake.push_frame("fake-front", &frame), 0);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+    assert!(matches!(pause_a.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(pause_b.as_mut().poll(&mut cx), Poll::Pending));
+
+    assert!(fake.complete_next_start());
+    assert!(matches!(
+        second_switch.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(matches!(
+        pause_a.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(matches!(
+        pause_b.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert_eq!(
+        session.device().as_ref().map(|d| d.id.as_str()),
+        Some("usb-cam")
+    );
+    assert_eq!(session.format(), Some(usb_format));
+    let captures = fake.active_captures();
+    assert_eq!(captures.len(), 1);
+    assert_eq!(captures[0].device_id, "usb-cam");
+    assert_eq!(captures[0].format, usb_format);
+    assert!(captures[0].paused);
+    assert_eq!(fake.push_frame("usb-cam", &frame), 0);
+    assert_eq!(fake.push_frame("fake-front", &frame), 0);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+    assert_eq!(probe.delivered(), 1);
+
+    fake.set_defer_starts(false);
+    for released_id in ["fake-back", "fake-front"] {
+        let probe_session =
+            CameraSession::new(CameraSessionConfig::new().with_device_id(released_id));
+        block_on_ready(probe_session.start()).unwrap();
+        block_on_ready(probe_session.stop()).unwrap();
+        block_on_ready(probe_session.close());
+    }
+    let usb_competitor = CameraSession::new(CameraSessionConfig::new().with_device_id("usb-cam"));
+    assert_eq!(
+        block_on_ready(usb_competitor.start()).unwrap_err().code(),
+        EBUSY
+    );
+    block_on_ready(usb_competitor.close());
+
+    block_on_ready(session.resume()).unwrap();
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(fake.push_frame("usb-cam", &frame), 1);
+    assert_eq!(probe.delivered(), 2);
+
+    block_on_ready(session.close());
+}
+
+#[test]
+fn cancelling_or_unplugging_deferred_switch_settles_waiting_pause_once_and_allows_retry() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let usb_device =
+        CameraDevice::new("usb-cam", "USB Cam", CameraFacing::External, Lens::External)
+            .with_formats(vec![CameraFormat::new(640, 480, 15.0, 30.0)]);
+    fake.plug_device(usb_device.clone());
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let probe = LifecycleProbe::attach(&session);
+    let pixels = [63u8; 16];
+    let frame = tiny_bgra_frame(&pixels);
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    block_on_ready(session.start()).unwrap();
+    fake.set_defer_starts(true);
+
+    let mut cancelled_switch = Box::pin(session.switch_device("fake-front"));
+    assert!(matches!(
+        cancelled_switch.as_mut().poll(&mut cx),
+        Poll::Pending
+    ));
+    let mut pause_on_cancel = Box::pin(session.pause());
+    assert!(matches!(
+        pause_on_cancel.as_mut().poll(&mut cx),
+        Poll::Pending
+    ));
+
+    drop(cancelled_switch);
+    assert_eq!(session.state(), CameraSessionState::Idle);
+    assert_eq!(
+        match pause_on_cancel.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(err)) => err.code(),
+            other => panic!("expected cancelled switch waiter to fail, got {other:?}"),
+        },
+        EIO
+    );
+    assert!(fake.complete_next_start());
+    assert!(fake.active_captures().is_empty());
+
+    fake.set_defer_starts(false);
+    let front_probe = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-front"));
+    block_on_ready(front_probe.start()).unwrap();
+    block_on_ready(front_probe.stop()).unwrap();
+    block_on_ready(front_probe.close());
+
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(session.state(), CameraSessionState::Running);
+
+    fake.set_defer_starts(true);
+    let mut unplug_switch = Box::pin(session.switch_device("usb-cam"));
+    assert!(matches!(
+        unplug_switch.as_mut().poll(&mut cx),
+        Poll::Pending
+    ));
+    let mut pause_on_unplug = Box::pin(session.pause());
+    assert!(matches!(
+        pause_on_unplug.as_mut().poll(&mut cx),
+        Poll::Pending
+    ));
+
+    assert!(fake.unplug_device("usb-cam"));
+    assert_eq!(session.state(), CameraSessionState::Idle);
+    assert_eq!(
+        probe.errors.borrow().last().copied(),
+        Some(CameraErrorKind::DeviceNotFound)
+    );
+    let pause_unplug_err = match pause_on_unplug.as_mut().poll(&mut cx) {
+        Poll::Ready(Err(err)) => err,
+        other => panic!("expected unplugged switch waiter to fail with ENOENT, got {other:?}"),
+    };
+    assert_eq!(pause_unplug_err.code(), ENOENT);
+
+    assert!(fake.complete_next_start());
+    assert!(matches!(
+        unplug_switch.as_mut().poll(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+    assert!(fake.active_captures().is_empty());
+
+    fake.set_defer_starts(false);
+    fake.plug_device(usb_device);
+    block_on_ready(session.switch_device("usb-cam")).unwrap();
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(
+        session.device().as_ref().map(|d| d.id.as_str()),
+        Some("usb-cam")
+    );
+    assert_eq!(fake.push_frame("usb-cam", &frame), 1);
+
+    block_on_ready(session.close());
+}
+
+#[test]
+fn same_device_reconfigure_and_switch_while_paused_keep_capture_warm_and_preserve_config() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let fhd = CameraFormat::new(1920, 1080, 15.0, 30.0);
+    let hd = CameraFormat::new(1280, 720, 15.0, 60.0);
+    let session = CameraSession::new(
+        CameraSessionConfig::new()
+            .with_device_id("fake-back")
+            .with_format(fhd)
+            .with_fps(24.0),
+    );
+    let probe = LifecycleProbe::attach(&session);
+    let pixels = [71u8; 16];
+    let frame = tiny_bgra_frame(&pixels);
+
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(fake.capture_start_count(), 1);
+    assert_eq!(session.format(), Some(fhd));
+    assert_eq!(fake.active_captures()[0].fps, 24.0);
+
+    block_on_ready(session.pause()).unwrap();
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+
+    block_on_ready(
+        session.configure(
+            CameraSessionConfig::new()
+                .with_device_id("fake-back")
+                .with_format(hd)
+                .with_fps(60.0)
+                .with_stabilization(StabilizationMode::Standard),
+        ),
+    )
+    .unwrap();
+    assert_eq!(fake.capture_start_count(), 1);
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert_eq!(session.format(), Some(hd));
+    assert_eq!(session.stabilization(), StabilizationMode::Standard);
+    let active = fake.active_captures();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].device_id, "fake-back");
+    assert_eq!(active[0].format, hd);
+    assert_eq!(active[0].fps, 60.0);
+    assert!(active[0].paused);
+    assert_eq!(active[0].stabilization, StabilizationMode::Standard);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+
+    block_on_ready(session.switch_device("fake-back")).unwrap();
+    assert_eq!(fake.capture_start_count(), 1);
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert_eq!(session.format(), Some(hd));
+    assert_eq!(fake.active_captures()[0].fps, 60.0);
+
+    block_on_ready(
+        session.configure(
+            CameraSessionConfig::new()
+                .with_device_id("fake-front")
+                .with_stabilization(StabilizationMode::Standard),
+        ),
+    )
+    .unwrap();
+    assert_eq!(fake.capture_start_count(), 2);
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert_eq!(
+        session.device().as_ref().map(|d| d.id.as_str()),
+        Some("fake-front")
+    );
+    assert_eq!(session.stabilization(), StabilizationMode::Off);
+    let replaced = fake.active_captures();
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0].device_id, "fake-front");
+    assert!(replaced[0].paused);
+    assert_eq!(fake.push_frame("fake-front", &frame), 0);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+    assert_eq!(probe.delivered(), 0);
+
+    block_on_ready(session.resume()).unwrap();
+    assert_eq!(fake.capture_start_count(), 2);
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(fake.push_frame("fake-front", &frame), 1);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+    assert_eq!(probe.delivered(), 1);
+
+    block_on_ready(session.close());
+}
+
+#[test]
+fn overlapping_switches_discard_late_completion_in_both_orders_and_block_stale_frames() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let usb_format = CameraFormat::new(640, 480, 15.0, 30.0);
+    fake.plug_device(
+        CameraDevice::new("usb-cam", "USB Cam", CameraFacing::External, Lens::External)
+            .with_formats(vec![usb_format]),
+    );
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let probe = LifecycleProbe::attach(&session);
+    let pixels = [73u8; 16];
+    let frame = tiny_bgra_frame(&pixels);
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    block_on_ready(session.start()).unwrap();
+    fake.set_defer_starts(true);
+
+    let mut slow_front = Box::pin(session.switch_device("fake-front"));
+    assert!(matches!(slow_front.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(fake.pending_start_count(), 1);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+
+    fake.set_defer_starts(false);
+    block_on_ready(session.switch_device("usb-cam")).unwrap();
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(
+        session.device().as_ref().map(|d| d.id.as_str()),
+        Some("usb-cam")
+    );
+    assert_eq!(fake.push_frame("usb-cam", &frame), 1);
+    assert_eq!(probe.delivered(), 1);
+
+    assert!(fake.complete_next_start());
+    assert_eq!(fake.push_frame("fake-front", &frame), 0);
+    assert_eq!(fake.push_frame("fake-back", &frame), 0);
+    assert_eq!(
+        match slow_front.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(err)) => err.code(),
+            other => panic!("expected superseded front switch error, got {other:?}"),
+        },
+        EIO
+    );
+    drop(slow_front);
+
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(
+        session.device().as_ref().map(|d| d.id.as_str()),
+        Some("usb-cam")
+    );
+    assert_eq!(fake.active_captures().len(), 1);
+    assert_eq!(fake.active_captures()[0].device_id, "usb-cam");
+    assert_eq!(fake.push_frame("usb-cam", &frame), 1);
+    assert_eq!(probe.delivered(), 2);
+
+    block_on_ready(session.pause()).unwrap();
+    fake.set_defer_starts(true);
+    let mut paused_switch = Box::pin(session.switch_device("fake-front"));
+    assert!(matches!(
+        paused_switch.as_mut().poll(&mut cx),
+        Poll::Pending
+    ));
+    let mut resume_fut = Box::pin(session.resume());
+    assert!(matches!(resume_fut.as_mut().poll(&mut cx), Poll::Pending));
+    let mut pause_again = Box::pin(session.pause());
+    assert!(matches!(pause_again.as_mut().poll(&mut cx), Poll::Pending));
+    assert_eq!(
+        match resume_fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(err)) => err.code(),
+            other => panic!("expected superseded resume error, got {other:?}"),
+        },
+        EIO
+    );
+
+    assert!(fake.complete_next_start());
+    assert!(matches!(
+        paused_switch.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(matches!(
+        pause_again.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert_eq!(
+        session.device().as_ref().map(|d| d.id.as_str()),
+        Some("fake-front")
+    );
+    assert!(fake.active_captures()[0].paused);
+    assert_eq!(fake.push_frame("fake-front", &frame), 0);
+    assert_eq!(fake.push_frame("usb-cam", &frame), 0);
+    assert_eq!(probe.delivered(), 2);
+
+    block_on_ready(session.close());
+}
+
+#[test]
+fn switch_and_configure_ebusy_and_enoent_errors_preserve_active_capture_and_allow_retry() {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let _guard = fake.enter();
+
+    let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
+    let competitor = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-front"));
+    let probe = LifecycleProbe::attach(&session);
+    let pixels = [79u8; 16];
+    let frame = tiny_bgra_frame(&pixels);
+
+    block_on_ready(session.start()).unwrap();
+    block_on_ready(competitor.start()).unwrap();
+    assert_eq!(fake.capture_start_count(), 2);
+
+    let busy_switch = block_on_ready(session.switch_device("fake-front")).unwrap_err();
+    assert_eq!(busy_switch.kind(), CameraErrorKind::Busy);
+    assert_eq!(busy_switch.code(), EBUSY);
+
+    let busy_config =
+        block_on_ready(session.configure(CameraSessionConfig::new().with_device_id("fake-front")))
+            .unwrap_err();
+    assert_eq!(busy_config.kind(), CameraErrorKind::Busy);
+    assert_eq!(busy_config.code(), EBUSY);
+
+    let missing_switch = block_on_ready(session.switch_device("usb-cam")).unwrap_err();
+    assert_eq!(missing_switch.kind(), CameraErrorKind::DeviceNotFound);
+    assert_eq!(missing_switch.code(), ENOENT);
+
+    let missing_config =
+        block_on_ready(session.configure(CameraSessionConfig::new().with_device_id("usb-cam")))
+            .unwrap_err();
+    assert_eq!(missing_config.kind(), CameraErrorKind::DeviceNotFound);
+    assert_eq!(missing_config.code(), ENOENT);
+
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(
+        session.device().as_ref().map(|d| d.id.as_str()),
+        Some("fake-back")
+    );
+    assert_eq!(fake.capture_start_count(), 2);
+    assert_eq!(fake.push_frame("fake-back", &frame), 1);
+    assert_eq!(probe.delivered(), 1);
+
+    block_on_ready(session.pause()).unwrap();
+    assert_eq!(
+        block_on_ready(session.switch_device("fake-front"))
+            .unwrap_err()
+            .code(),
+        EBUSY
+    );
+    assert_eq!(
+        block_on_ready(session.configure(CameraSessionConfig::new().with_device_id("usb-cam")))
+            .unwrap_err()
+            .code(),
+        ENOENT
+    );
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert_eq!(
+        session.device().as_ref().map(|d| d.id.as_str()),
+        Some("fake-back")
+    );
+
+    block_on_ready(competitor.stop()).unwrap();
+    block_on_ready(session.configure(CameraSessionConfig::new().with_device_id("fake-front")))
+        .unwrap();
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert_eq!(
+        session.device().as_ref().map(|d| d.id.as_str()),
+        Some("fake-front")
+    );
+    assert!(fake.active_captures()[0].paused);
+
+    fake.plug_device(
+        CameraDevice::new("usb-cam", "USB Cam", CameraFacing::External, Lens::External)
+            .with_formats(vec![CameraFormat::new(640, 480, 15.0, 30.0)]),
+    );
+    block_on_ready(session.switch_device("usb-cam")).unwrap();
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert_eq!(
+        session.device().as_ref().map(|d| d.id.as_str()),
+        Some("usb-cam")
+    );
+
+    block_on_ready(session.resume()).unwrap();
+    assert_eq!(fake.push_frame("usb-cam", &frame), 1);
+    assert_eq!(probe.delivered(), 2);
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    fake.set_defer_starts(true);
+    let mut busy_backend_switch = Box::pin(session.switch_device("fake-front"));
+    assert!(matches!(
+        busy_backend_switch.as_mut().poll(&mut cx),
+        Poll::Pending
+    ));
+    let mut waiting_pause = Box::pin(session.pause());
+    assert!(matches!(
+        waiting_pause.as_mut().poll(&mut cx),
+        Poll::Pending
+    ));
+
+    fake.set_start_error(Some(CameraError::new(
+        CameraErrorKind::Busy,
+        "external process holds front camera",
+    )));
+    assert!(fake.complete_next_start());
+    assert_eq!(
+        match busy_backend_switch.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(err)) => err.code(),
+            other => panic!("expected backend EBUSY on switch, got {other:?}"),
+        },
+        EBUSY
+    );
+    assert_eq!(
+        match waiting_pause.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(err)) => err.code(),
+            other => panic!("expected backend EBUSY on waiting pause, got {other:?}"),
+        },
+        EBUSY
+    );
+    assert_eq!(session.state(), CameraSessionState::Idle);
+    assert_eq!(
+        probe.errors.borrow().last().copied(),
+        Some(CameraErrorKind::Busy)
+    );
+    assert!(fake.active_captures().is_empty());
+
+    fake.set_start_error(None);
+    fake.set_defer_starts(false);
+    block_on_ready(session.switch_device("fake-front")).unwrap();
+    block_on_ready(session.start()).unwrap();
+    assert_eq!(session.state(), CameraSessionState::Running);
+    assert_eq!(
+        session.device().as_ref().map(|d| d.id.as_str()),
+        Some("fake-front")
+    );
+    assert_eq!(fake.push_frame("fake-front", &frame), 1);
+    assert_eq!(probe.delivered(), 3);
+
+    block_on_ready(competitor.close());
+    block_on_ready(session.close());
+}
+
+#[component]
+fn InterruptedConfigureProbe() -> impl IntoElement {
+    let session = CameraSession::new(
+        CameraSessionConfig::new()
+            .with_device_id("fake-back")
+            .with_pause_in_background(false),
+    );
+    let summary = signal(SharedString::from("Idle:none"));
+    let s_state = session.clone();
+    let _state_sub = stored(Some(session.on_state(move |ev| {
+        let dev = s_state.device().map_or("none".to_owned(), |d| d.id);
+        summary.set(SharedString::from(format!("{:?}:{dev}", ev.state)));
+    })));
+    let start_s = session.clone();
+    let switch_bg_pause = session.clone();
+    let config_back_bg = session.clone();
+    let _keep = stored(session);
+
+    nsh_core::element::desktop::window()
+        .id("main")
+        .content(move || {
+            let start_s = start_s.clone();
+            let switch_bg_pause = switch_bg_pause.clone();
+            let config_back_bg = config_back_bg.clone();
+            view()
+                .flex_1()
+                .child(text(move || format!("bgcfg:{}", summary.get())))
+                .child(
+                    view()
+                        .test_id("start")
+                        .on_press(move || {
+                            let s = start_s.clone();
+                            spawn(async move {
+                                let _ = s.start().await;
+                            });
+                        })
+                        .child(text("Start")),
+                )
+                .child(
+                    view()
+                        .test_id("switch-front-bg-pause")
+                        .on_press(move || {
+                            let s = switch_bg_pause.clone();
+                            spawn(async move {
+                                let _ = s
+                                    .configure(
+                                        CameraSessionConfig::new()
+                                            .with_device_id("fake-front")
+                                            .with_pause_in_background(true),
+                                    )
+                                    .await;
+                            });
+                        })
+                        .child(text("SwitchFrontBgPause")),
+                )
+                .child(
+                    view()
+                        .test_id("config-back-while-bg")
+                        .on_press(move || {
+                            let s = config_back_bg.clone();
+                            spawn(async move {
+                                let _ = s
+                                    .configure(
+                                        CameraSessionConfig::new()
+                                            .with_device_id("fake-back")
+                                            .with_format(CameraFormat::new(1280, 720, 15.0, 60.0))
+                                            .with_pause_in_background(true),
+                                    )
+                                    .await;
+                            });
+                        })
+                        .child(text("ConfigBackWhileBg")),
+                )
+        })
+}
+
+#[test]
+fn configure_during_system_and_background_interruption_applies_format_and_device_on_recovery()
+-> Result<(), String> {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    {
+        let _guard = fake.enter();
+        let fhd = CameraFormat::new(1920, 1080, 15.0, 30.0);
+        let hd = CameraFormat::new(1280, 720, 15.0, 60.0);
+        let session = CameraSession::new(
+            CameraSessionConfig::new()
+                .with_device_id("fake-back")
+                .with_format(fhd),
+        );
+        let probe = LifecycleProbe::attach(&session);
+        let pixels = [83u8; 16];
+        let frame = tiny_bgra_frame(&pixels);
+
+        block_on_ready(session.start()).unwrap();
+        fake.inject_interruption(InterruptionReason::System);
+        assert_eq!(session.state(), CameraSessionState::Interrupted);
+
+        block_on_ready(
+            session.configure(
+                CameraSessionConfig::new()
+                    .with_device_id("fake-back")
+                    .with_format(hd),
+            ),
+        )
+        .unwrap();
+        assert_eq!(session.state(), CameraSessionState::Interrupted);
+
+        fake.end_interruption(InterruptionReason::System);
+        assert_eq!(session.state(), CameraSessionState::Running);
+        assert_eq!(session.format(), Some(hd));
+        assert_eq!(fake.active_captures()[0].format, hd);
+        assert_eq!(fake.push_frame("fake-back", &frame), 1);
+        assert_eq!(probe.delivered(), 1);
+
+        block_on_ready(session.pause()).unwrap();
+        fake.inject_interruption(InterruptionReason::System);
+        block_on_ready(session.configure(CameraSessionConfig::new().with_device_id("fake-front")))
+            .unwrap();
+        fake.end_interruption(InterruptionReason::System);
+
+        assert_eq!(session.state(), CameraSessionState::Paused);
+        assert_eq!(
+            session.device().as_ref().map(|d| d.id.as_str()),
+            Some("fake-front")
+        );
+        assert!(fake.active_captures()[0].paused);
+        assert_eq!(fake.push_frame("fake-front", &frame), 0);
+        assert_eq!(fake.push_frame("fake-back", &frame), 0);
+
+        block_on_ready(session.resume()).unwrap();
+        assert_eq!(fake.push_frame("fake-front", &frame), 1);
+        assert_eq!(probe.delivered(), 2);
+
+        block_on_ready(session.close());
+    }
+
+    fake.reset();
+    fake.set_authorization(Authorization::Granted);
+    let mut app = Headless::start(EngineConfig {
+        context: fake.engine_context(),
+        ..EngineConfig::new(Root::of::<InterruptedConfigureProbe>())
+    })
+    .map_err(|error| error.to_string())?;
+
+    app.wait_for("text:bgcfg:Idle:none")?;
+    app.press("id:start")?;
+    app.wait_for("text:bgcfg:Running:fake-back")?;
+    assert_eq!(fake.capture_start_count(), 1);
+
+    app.set_environment("bg", |env| env.lifecycle = Lifecycle::Background)?;
+    app.press("id:switch-front-bg-pause")?;
+    app.wait_for("text:bgcfg:Interrupted:fake-front")?;
+    assert_eq!(fake.capture_start_count(), 1);
+    assert!(fake.active_captures().is_empty());
+
+    app.press("id:config-back-while-bg")?;
+    assert!(fake.active_captures().is_empty());
+
+    app.set_environment("fg", |env| env.lifecycle = Lifecycle::Active)?;
+    app.wait_for("text:bgcfg:Running:fake-back")?;
+    assert_eq!(fake.capture_start_count(), 2);
+    assert_eq!(
+        fake.active_captures()[0].format,
+        CameraFormat::new(1280, 720, 15.0, 60.0)
+    );
+
+    Ok(())
+}

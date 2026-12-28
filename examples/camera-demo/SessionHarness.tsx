@@ -68,6 +68,7 @@ function SessionHarness() {
   const reentrantResult = signal<string>("none");
   const disposeEventsResult = signal<string>("none");
   const lastAction = signal<string>("ready");
+  const actionLog = signal<string>("none");
 
   const append = (sig: typeof stateTrail, entry: string) => {
     sig.update((current) => (current === "none" ? entry : `${current},${entry}`));
@@ -106,10 +107,13 @@ function SessionHarness() {
       .then(() => {
         snapshot.set(formatSnapshot(primary));
         lastAction.set(`${tag}:ok`);
+        append(actionLog, `${tag}:ok`);
       })
       .catch((error: unknown) => {
         snapshot.set(formatSnapshot(primary));
-        lastAction.set(`${tag}:${describeError(error)}`);
+        const desc = `${tag}:${describeError(error)}`;
+        lastAction.set(desc);
+        append(actionLog, desc);
       });
   };
 
@@ -283,7 +287,7 @@ function SessionHarness() {
   };
 
   return (
-    <View class="flex-1 gap-2 bg-background p-4">
+    <View class="flex-1 gap-1 bg-background p-2">
       <Text testID="snapshot" class="text-xs text-foreground">
         {`snap:${snapshot()}`}
       </Text>
@@ -337,6 +341,26 @@ function SessionHarness() {
           <Text>Config Bad</Text>
         </Button>
         <Button
+          testID="config-front-btn"
+          onPress={() => runAction("config-front", () => primary.configure({ deviceId: "fake-front" }))}
+        >
+          <Text>Config Front</Text>
+        </Button>
+        <Button
+          testID="config-missing-btn"
+          onPress={() =>
+            runAction("config-missing", () => primary.configure({ deviceId: "does-not-exist" }))
+          }
+        >
+          <Text>Config Missing</Text>
+        </Button>
+        <Button
+          testID="config-usb-btn"
+          onPress={() => runAction("config-usb", () => primary.configure({ deviceId: "usb-cam" }))}
+        >
+          <Text>Config USB</Text>
+        </Button>
+        <Button
           testID="switch-front-btn"
           onPress={() => runAction("switch-front", () => primary.switchDevice("fake-front"))}
         >
@@ -388,6 +412,12 @@ function SessionHarness() {
           onPress={() => runAction("keepalive-start", () => desktopKeepAlive.start())}
         >
           <Text>Start KeepAlive</Text>
+        </Button>
+        <Button
+          testID="stop-keepalive-btn"
+          onPress={() => runAction("keepalive-stop", () => desktopKeepAlive.stop())}
+        >
+          <Text>Stop KeepAlive</Text>
         </Button>
         <Button
           testID="unsub-state-btn"
@@ -480,6 +510,9 @@ function SessionHarness() {
           <Text>Stab Cinematic</Text>
         </Button>
       </View>
+      <Text testID="action-log" class="text-xs text-foreground">
+        {`action-log:${actionLog()}`}
+      </Text>
     </View>
   );
 }

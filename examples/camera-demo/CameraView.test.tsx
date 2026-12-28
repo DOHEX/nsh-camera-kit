@@ -236,3 +236,45 @@ test("Detached CameraView stops receiving updates during interruption recovery a
   await app.waitFor("text:state:closed;action:close:ok;taps:0");
   expect(await app.fake(FAKE, "attachedPreviews")).toEqual([]);
 });
+
+test("CameraView updates ViewfinderGeometry for in-place reconfigure and device switch while paused", async () => {
+  const app = await open("./CameraViewHarness.tsx");
+  await app.waitFor("text:state:idle;action:ready;taps:0");
+  await app.fake(FAKE, "setAuthorization", ["granted"]);
+
+  await app.press("id:start-btn");
+  await app.waitFor("text:state:running;action:start:ok;taps:0");
+  await app.waitFor(
+    "text:geo:400x300|1920x1080|upright|cover|false|-66.67,0.00,533.33,300.00;main:1;overlay:0",
+  );
+  expect(await app.fake(FAKE, "captureStartCount")).toBe(1);
+
+  await app.press("id:pause-btn");
+  await app.waitFor("text:state:paused;action:pause:ok;taps:0");
+
+  await app.press("id:reconfigure-btn");
+  await app.waitFor("text:state:paused;action:reconfigure:ok;taps:0");
+  await app.waitFor(
+    "text:geo:400x300|1280x720|upright|cover|false|-66.67,0.00,533.33,300.00;main:2;overlay:0",
+  );
+  expect(await app.fake(FAKE, "captureStartCount")).toBe(1);
+
+  await app.press("id:switch-front-btn");
+  await app.waitFor("text:state:paused;action:switch-front:ok;taps:0");
+  await app.waitFor(
+    "text:geo:400x300|1280x720|upright|cover|true|-66.67,0.00,533.33,300.00;main:3;overlay:0",
+  );
+  expect(await app.fake(FAKE, "captureStartCount")).toBe(2);
+
+  const captures = (await app.fake(FAKE, "activeCaptures")) as Array<{
+    deviceId: string;
+    paused: boolean;
+  }>;
+  expect(captures).toHaveLength(1);
+  expect(captures[0].deviceId).toBe("fake-front");
+  expect(captures[0].paused).toBe(true);
+
+  await app.press("id:resume-btn");
+  await app.waitFor("text:state:running;action:resume:ok;taps:0");
+  expect(await app.fake(FAKE, "captureStartCount")).toBe(2);
+});
