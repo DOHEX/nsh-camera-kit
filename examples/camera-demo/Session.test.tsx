@@ -693,3 +693,88 @@ test("CameraSession preserves cross-kind event order, supports re-entrant unsubs
   await app.press("id:test-dispose-events-btn");
   await app.waitFor("text:dispose-events:first=0|second=0");
 });
+
+test("CameraSession preserves snapshots and event order across failed start recovery, repeated calls, warm resume via start, and close during deferred start", async () => {
+  const app = await open("./SessionHarness.tsx");
+  await app.waitFor("text:action:ready");
+  await app.fake(FAKE, "setAuthorization", ["granted"]);
+
+  const frame = {
+    width: 2,
+    height: 2,
+    pixelFormat: "bgra",
+    planes: [{ data: new Array(16).fill(18), rowStride: 8, pixelStride: 4 }],
+  };
+
+  await app.press("id:stop-btn");
+  await app.waitFor("text:action:stop:ok");
+  await app.press("id:pause-btn");
+  await app.waitFor("text:action:pause:Error:EIO:io");
+  await app.press("id:resume-btn");
+  await app.waitFor("text:action:resume:Error:EIO:io");
+  expect(app.shows("text:states:none")).toBe(true);
+
+  await app.fake(FAKE, "setStartError", [{ kind: "io", message: "transient open error" }]);
+  await app.press("id:start-btn");
+  await app.waitFor("text:action:start:Error:EIO:io");
+  await app.waitFor("text:states:idle->starting,starting->idle");
+  await app.waitFor("text:errors:EIO:io");
+  await app.waitFor(
+    "text:snap:state=idle|dev=none|fmt=none|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
+  );
+  expect(await app.fake(FAKE, "activeCaptures")).toEqual([]);
+
+  await app.fake(FAKE, "setStartError", [null]);
+  await app.press("id:start-btn");
+  await app.waitFor("text:action:start:ok");
+  await app.waitFor(
+    "text:snap:state=running|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
+  );
+  expect(await app.fake(FAKE, "captureStartCount")).toBe(1);
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(1);
+
+  await app.press("id:start-btn");
+  await app.waitFor("text:action:start:ok");
+  await app.press("id:resume-btn");
+  await app.waitFor("text:action:resume:ok");
+  expect(await app.fake(FAKE, "captureStartCount")).toBe(1);
+
+  await app.press("id:pause-btn");
+  await app.waitFor("text:action:pause:ok");
+  await app.press("id:pause-btn");
+  await app.waitFor("text:action:pause:ok");
+  expect(await app.fake(FAKE, "captureStartCount")).toBe(1);
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(0);
+
+  await app.press("id:start-btn");
+  await app.waitFor("text:action:start:ok");
+  await app.waitFor(
+    "text:snap:state=running|dev=fake-back|fmt=1280x720@15-60|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
+  );
+  expect(await app.fake(FAKE, "captureStartCount")).toBe(1);
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(1);
+
+  await app.press("id:stop-btn");
+  await app.waitFor("text:action:stop:ok");
+  await app.press("id:stop-btn");
+  await app.waitFor("text:action:stop:ok");
+
+  await app.fake(FAKE, "setDeferStarts", [true]);
+  await app.press("id:start-btn");
+  await app.waitFor(
+    "text:states:idle->starting,starting->idle,idle->starting,starting->running,running->paused,paused->running,running->idle,idle->starting",
+  );
+  expect(await app.fake(FAKE, "pendingStartCount")).toBe(1);
+
+  await app.press("id:close-btn");
+  await app.waitFor("text:action:close:ok");
+  expect(await app.fake(FAKE, "completeNextStart")).toBe(true);
+  await app.waitFor("text:action:start:Error:EIO:io");
+  await app.waitFor(
+    "text:snap:state=closed|dev=none|fmt=none|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
+  );
+  expect(await app.fake(FAKE, "activeCaptures")).toEqual([]);
+  await app.waitFor(
+    "text:ordered:s:idle->starting,s:starting->idle,e:EIO:io,s:idle->starting,s:starting->running,s:running->paused,s:paused->running,s:running->idle,s:idle->starting,s:starting->closed",
+  );
+});
