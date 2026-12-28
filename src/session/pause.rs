@@ -274,22 +274,6 @@ impl SessionData {
             .filter(|pending| pending.capture_epoch == capture_epoch)
     }
 
-    pub(super) fn apply_pause_state(&mut self, paused: bool) -> Option<CameraStateEvent> {
-        if !matches!(
-            self.state,
-            CameraSessionState::Running | CameraSessionState::Paused
-        ) {
-            return None;
-        }
-        let target_state = HardwarePauseState::state_for(paused);
-        if self.state == target_state {
-            return None;
-        }
-        let previous = self.state;
-        self.state = target_state;
-        Some(CameraStateEvent::new(previous, target_state))
-    }
-
     fn begin_pause_poll(
         &mut self,
         capture_epoch: u64,
@@ -370,7 +354,7 @@ impl SessionData {
                 self.hardware_paused = HardwarePauseState::Known(target);
                 if desired == target {
                     let pending = self.pending_pause.take().expect("pending pause checked");
-                    let transition = self.apply_pause_state(target);
+                    let transition = self.lifecycle.transition_pause_state(target);
                     ReadyAction::Settled {
                         transition,
                         error_event: None,
@@ -390,7 +374,7 @@ impl SessionData {
                 if desired != target {
                     if self.hardware_paused == HardwarePauseState::Known(desired) {
                         let pending = self.pending_pause.take().expect("pending pause checked");
-                        let transition = self.apply_pause_state(desired);
+                        let transition = self.lifecycle.transition_pause_state(desired);
                         ReadyAction::Settled {
                             transition,
                             error_event: None,
@@ -408,7 +392,9 @@ impl SessionData {
                 } else {
                     let pending = self.pending_pause.take().expect("pending pause checked");
                     let transition = match self.hardware_paused {
-                        HardwarePauseState::Known(hw_paused) => self.apply_pause_state(hw_paused),
+                        HardwarePauseState::Known(hw_paused) => {
+                            self.lifecycle.transition_pause_state(hw_paused)
+                        }
                         HardwarePauseState::Uncertain => None,
                     };
                     ReadyAction::Settled {
