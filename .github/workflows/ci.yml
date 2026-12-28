@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
   schedule:
     - cron: "0 2 * * 1"
 
@@ -83,9 +84,41 @@ jobs:
           android/check-link.sh x86_64-linux-android
       - run: android/build-aar.sh --check
 
+  changes:
+    name: Detect Android changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      android: ${{ steps.filter.outputs.android }}
+    steps:
+      - name: Check PR files for Android-specific paths
+        id: filter
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          files="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)')"
+          printf '%s\n' "$files"
+          if grep -E '^(src/android/|android/|examples/android-camera/|build\.rs$|Cargo\.(toml|lock)$|mise\.toml$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)' >/dev/null <<< "$files"; then
+            echo "android=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "android=false" >> "$GITHUB_OUTPUT"
+          fi
+
   android-emulator:
     name: Android Emulator (API 34)
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: >-
+      !cancelled() && (
+        github.event_name == 'push' ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.android == 'true')
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
