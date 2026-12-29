@@ -1234,3 +1234,100 @@ fn interruption_recovery_and_session_close_respect_mounted_and_detached_views() 
     assert!(fake.attached_previews().is_empty());
     Ok(())
 }
+
+#[test]
+fn paused_in_place_reconfigure_and_device_switch_update_viewfinder_geometry_without_extra_restarts()
+-> Result<(), String> {
+    let fake = FakeCamera::new();
+    fake.set_authorization(Authorization::Granted);
+    let fhd = CameraFormat::new(1920, 1080, 15.0, 30.0);
+    let hd = CameraFormat::new(1280, 720, 15.0, 60.0);
+    let session = CameraSession::new(
+        CameraSessionConfig::new()
+            .with_device_id("fake-back")
+            .with_format(fhd),
+    );
+    let unused = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-front"));
+    {
+        let _guard = fake.enter();
+        block_on_ready(session.start()).map_err(|err| err.to_string())?;
+        block_on_ready(session.pause()).map_err(|err| err.to_string())?;
+    }
+    assert_eq!(fake.capture_start_count(), 1);
+    assert_eq!(session.state(), CameraSessionState::Paused);
+
+    let pass_first = session.clone();
+    let pass_second = unused;
+    let mut app = Headless::start(EngineConfig {
+        context: fake.engine_context(),
+        ..EngineConfig::new(Root::new::<SessionSwapProbe>(move || {
+            SessionSwapProbeProps {
+                first: Prop::from(pass_first.clone()),
+                second: Prop::from(pass_second.clone()),
+            }
+        }))
+    })
+    .map_err(|error| error.to_string())?;
+
+    app.wait_for(
+        "text:swap:320x240|1920x1080|Upright|Cover|false|-53.33,0.00,426.67,240.00;count:1",
+    )?;
+
+    {
+        let _guard = fake.enter();
+        block_on_ready(
+            session.configure(
+                CameraSessionConfig::new()
+                    .with_device_id("fake-back")
+                    .with_format(hd),
+            ),
+        )
+        .map_err(|err| err.to_string())?;
+    }
+    app.wait_for(
+        "text:swap:320x240|1280x720|Upright|Cover|false|-53.33,0.00,426.67,240.00;count:2",
+    )?;
+    assert_eq!(fake.capture_start_count(), 1);
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert!(fake.active_captures()[0].paused);
+
+    {
+        let _guard = fake.enter();
+        block_on_ready(session.configure(CameraSessionConfig::new().with_device_id("fake-front")))
+            .map_err(|err| err.to_string())?;
+    }
+    app.wait_for(
+        "text:swap:320x240|1280x720|Upright|Cover|true|-53.33,0.00,426.67,240.00;count:3",
+    )?;
+    assert_eq!(fake.capture_start_count(), 2);
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert!(fake.active_captures()[0].paused);
+    assert!(fake.attached_previews()[0].mirrored);
+
+    fake.inject_interruption(InterruptionReason::System);
+    {
+        let _guard = fake.enter();
+        block_on_ready(
+            session.configure(
+                CameraSessionConfig::new()
+                    .with_device_id("fake-back")
+                    .with_format(fhd),
+            ),
+        )
+        .map_err(|err| err.to_string())?;
+    }
+    fake.end_interruption(InterruptionReason::System);
+
+    app.wait_for(
+        "text:swap:320x240|1920x1080|Upright|Cover|false|-53.33,0.00,426.67,240.00;count:4",
+    )?;
+    assert_eq!(session.state(), CameraSessionState::Paused);
+    assert!(fake.active_captures()[0].paused);
+    assert!(!fake.attached_previews()[0].mirrored);
+
+    {
+        let _guard = fake.enter();
+        block_on_ready(session.close());
+    }
+    Ok(())
+}

@@ -290,8 +290,4 @@ impl<T> OneShot<T> {
             .0
             .take()
     }
-
-    pub(crate) async fn wait(&self) -> T {
-        poll_fn(|cx| self.poll_wait(cx)).await
-    }
 }

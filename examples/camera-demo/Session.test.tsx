@@ -778,3 +778,215 @@ test("CameraSession preserves snapshots and event order across failed start reco
     "text:ordered:s:idle->starting,s:starting->idle,e:EIO:io,s:idle->starting,s:starting->running,s:running->paused,s:paused->running,s:running->idle,s:idle->starting,s:starting->closed",
   );
 });
+
+test("CameraSession coordinates paused in-place reconfigure, deferred switch with pause/resume, overlapping switches, and EBUSY/ENOENT retries", async () => {
+  const app = await open("./SessionHarness.tsx");
+  await app.waitFor("text:action:ready");
+  await app.fake(FAKE, "setAuthorization", ["granted"]);
+
+  const frame = {
+    width: 2,
+    height: 2,
+    pixelFormat: "bgra",
+    planes: [{ data: new Array(16).fill(22), rowStride: 8, pixelStride: 4 }],
+  };
+
+  await app.press("id:start-btn");
+  await app.waitFor("text:action:start:ok");
+  expect(await app.fake(FAKE, "captureStartCount")).toBe(1);
+
+  await app.press("id:pause-btn");
+  await app.waitFor("text:action:pause:ok");
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(0);
+
+  await app.press("id:config-explicit-btn");
+  await app.waitFor("text:action:configure-explicit:ok");
+  await app.waitFor(
+    "text:snap:state=paused|dev=fake-back|fmt=1920x1080@15-30|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
+  );
+  expect(await app.fake(FAKE, "captureStartCount")).toBe(1);
+  expect(await app.fake(FAKE, "activeCaptures")).toEqual([
+    {
+      deviceId: "fake-back",
+      format: { width: 1920, height: 1080, minFps: 15, maxFps: 30 },
+      fps: 24,
+      paused: true,
+      zoom: 1,
+      torch: "off",
+      torchLevel: 0,
+      exposureBias: 0,
+      focusMode: "continuousAuto",
+      exposureMode: "continuousAuto",
+      focusPoint: null,
+      exposurePoint: null,
+      stabilization: "off",
+      pixelFormat: null,
+    },
+  ]);
+
+  await app.press("id:switch-back-btn");
+  await app.waitFor("text:action:switch-back:ok");
+  expect(await app.fake(FAKE, "captureStartCount")).toBe(1);
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(0);
+
+  await app.press("id:start-keepalive-btn");
+  await app.waitFor("text:action:keepalive-start:ok");
+
+  await app.press("id:switch-front-btn");
+  await app.waitFor("text:action:switch-front:Error:EBUSY:busy");
+  await app.press("id:config-front-btn");
+  await app.waitFor("text:action:config-front:Error:EBUSY:busy");
+  await app.press("id:switch-missing-btn");
+  await app.waitFor("text:action:switch-missing:Error:ENOENT:deviceNotFound");
+  await app.press("id:config-missing-btn");
+  await app.waitFor("text:action:config-missing:Error:ENOENT:deviceNotFound");
+  await app.waitFor(
+    "text:snap:state=paused|dev=fake-back|fmt=1920x1080@15-30|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
+  );
+
+  await app.press("id:stop-keepalive-btn");
+  await app.waitFor("text:action:keepalive-stop:ok");
+
+  await app.press("id:config-front-btn");
+  await app.waitFor("text:action:config-front:ok");
+  await app.waitFor(
+    "text:snap:state=paused|dev=fake-front|fmt=1280x720@15-30|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
+  );
+  expect(await app.fake(FAKE, "pushFrame", ["fake-front", frame])).toBe(0);
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(0);
+
+  await app.press("id:resume-btn");
+  await app.waitFor("text:action:resume:ok");
+  expect(await app.fake(FAKE, "pushFrame", ["fake-front", frame])).toBe(1);
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(0);
+
+  await app.fake(FAKE, "plugDevice", [
+    {
+      id: "usb-cam",
+      label: "USB Cam",
+      facing: "external",
+      lens: "external",
+      isDefault: false,
+      hasTorch: false,
+      supportsTorchLevel: false,
+      minZoom: 1,
+      maxZoom: 1,
+      opticalZoomSwitchFactors: [],
+      supportsFocusPoint: false,
+      supportsExposurePoint: false,
+      exposureBiasRange: null,
+      supportsStabilization: false,
+      formats: [{ width: 640, height: 480, minFps: 15, maxFps: 30 }],
+    },
+  ]);
+
+  await app.fake(FAKE, "setDeferStarts", [true]);
+  await app.press("id:switch-back-btn");
+  expect(await app.fake(FAKE, "pendingStartCount")).toBe(1);
+  await app.press("id:pause-btn");
+  await app.press("id:config-usb-btn");
+  expect(await app.fake(FAKE, "pendingStartCount")).toBe(2);
+
+  expect(await app.fake(FAKE, "completeNextStart")).toBe(true);
+  await app.waitFor("text:action:switch-back:Error:EIO:io");
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(0);
+
+  expect(await app.fake(FAKE, "completeNextStart")).toBe(true);
+  await app.waitFor(
+    "text:snap:state=paused|dev=usb-cam|fmt=640x480@15-30|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
+  );
+  await app.waitFor("text:action-log:start:ok,pause:ok,configure-explicit:ok,switch-back:ok,keepalive-start:ok,switch-front:Error:EBUSY:busy,config-front:Error:EBUSY:busy,switch-missing:Error:ENOENT:deviceNotFound,config-missing:Error:ENOENT:deviceNotFound,keepalive-stop:ok,config-front:ok,resume:ok,switch-back:Error:EIO:io,config-usb:ok,pause:ok");
+  expect(await app.fake(FAKE, "pushFrame", ["usb-cam", frame])).toBe(0);
+
+  await app.fake(FAKE, "setDeferStarts", [false]);
+  await app.press("id:resume-btn");
+  await app.waitFor("text:action:resume:ok");
+  expect(await app.fake(FAKE, "pushFrame", ["usb-cam", frame])).toBe(1);
+
+  await app.fake(FAKE, "setDeferStarts", [true]);
+  await app.press("id:switch-front-btn");
+  expect(await app.fake(FAKE, "pendingStartCount")).toBe(1);
+  await app.press("id:pause-btn");
+  await app.press("id:resume-btn");
+  await app.waitFor("text:action:pause:Error:EIO:io");
+
+  expect(await app.fake(FAKE, "completeNextStart")).toBe(true);
+  await app.waitFor(
+    "text:snap:state=running|dev=fake-front|fmt=1280x720@15-30|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
+  );
+  await app.waitFor("text:action-log:start:ok,pause:ok,configure-explicit:ok,switch-back:ok,keepalive-start:ok,switch-front:Error:EBUSY:busy,config-front:Error:EBUSY:busy,switch-missing:Error:ENOENT:deviceNotFound,config-missing:Error:ENOENT:deviceNotFound,keepalive-stop:ok,config-front:ok,resume:ok,switch-back:Error:EIO:io,config-usb:ok,pause:ok,resume:ok,pause:Error:EIO:io,switch-front:ok,resume:ok");
+  expect(await app.fake(FAKE, "pushFrame", ["fake-front", frame])).toBe(1);
+  expect(await app.fake(FAKE, "pushFrame", ["usb-cam", frame])).toBe(0);
+});
+
+test("CameraSession applies configure format and device changes accepted during interruption on recovery", async () => {
+  const app = await open("./SessionHarness.tsx");
+  await app.waitFor("text:action:ready");
+  await app.fake(FAKE, "setAuthorization", ["granted"]);
+
+  const frame = {
+    width: 2,
+    height: 2,
+    pixelFormat: "bgra",
+    planes: [{ data: new Array(16).fill(29), rowStride: 8, pixelStride: 4 }],
+  };
+
+  await app.press("id:start-btn");
+  await app.waitFor("text:action:start:ok");
+
+  await app.fake(FAKE, "injectInterruption", ["system"]);
+  await app.waitFor("text:interrupts:true:system");
+  await app.press("id:config-explicit-btn");
+  await app.waitFor("text:action:configure-explicit:ok");
+
+  await app.fake(FAKE, "endInterruption", ["system"]);
+  await app.waitFor("text:interrupts:true:system,false:system");
+  await app.waitFor(
+    "text:snap:state=running|dev=fake-back|fmt=1920x1080@15-30|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
+  );
+  expect(await app.fake(FAKE, "activeCaptures")).toEqual([
+    {
+      deviceId: "fake-back",
+      format: { width: 1920, height: 1080, minFps: 15, maxFps: 30 },
+      fps: 24,
+      paused: false,
+      zoom: 1,
+      torch: "off",
+      torchLevel: 0,
+      exposureBias: 0,
+      focusMode: "continuousAuto",
+      exposureMode: "continuousAuto",
+      focusPoint: null,
+      exposurePoint: null,
+      stabilization: "off",
+      pixelFormat: null,
+    },
+  ]);
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(1);
+
+  await app.press("id:pause-btn");
+  await app.waitFor("text:action:pause:ok");
+  await app.fake(FAKE, "injectInterruption", ["system"]);
+  await app.waitFor("text:interrupts:true:system,false:system,true:system");
+  await app.press("id:config-front-btn");
+  await app.waitFor("text:action:config-front:ok");
+
+  await app.fake(FAKE, "endInterruption", ["system"]);
+  await app.waitFor("text:interrupts:true:system,false:system,true:system,false:system");
+  await app.waitFor(
+    "text:snap:state=paused|dev=fake-front|fmt=1280x720@15-30|zoom=1|torch=off:0|ev=0|focus=continuousAuto@none|exp=continuousAuto@none|stab=off",
+  );
+  const captures = (await app.fake(FAKE, "activeCaptures")) as Array<{
+    deviceId: string;
+    paused: boolean;
+  }>;
+  expect(captures).toHaveLength(1);
+  expect(captures[0].deviceId).toBe("fake-front");
+  expect(captures[0].paused).toBe(true);
+  expect(await app.fake(FAKE, "pushFrame", ["fake-front", frame])).toBe(0);
+  expect(await app.fake(FAKE, "pushFrame", ["fake-back", frame])).toBe(0);
+
+  await app.press("id:resume-btn");
+  await app.waitFor("text:action:resume:ok");
+  expect(await app.fake(FAKE, "pushFrame", ["fake-front", frame])).toBe(1);
+});

@@ -7,6 +7,7 @@ mod lifecycle;
 mod ownership;
 mod pause;
 mod preview;
+mod reconfigure;
 
 use std::cell::Cell;
 use std::fmt;
@@ -20,24 +21,24 @@ use nsh_core::prelude::{effect, lifecycle, spawn, untracked};
 
 use self::consumers::FrameConsumers;
 pub use self::consumers::{FrameConsumerOptions, FrameSubscription};
-use self::controls::{ControlCommand, ControlState, requested_stabilization};
+use self::controls::{ControlCommand, ControlState};
 use self::events::{EngineEventHub, EngineEventPump, EventDispatcher, SessionEvents};
-use self::lifecycle::{LifecycleState, OpenedCapture, ReleasedHardware, preflight_access};
+use self::lifecycle::{LifecycleState, PendingSwitch, ReleasedHardware};
 use self::ownership::{
     CaptureAttempt, CaptureOwnership, DeviceWatch, ReleasedCapture, StagedCapture,
 };
 use self::pause::{HardwarePauseState, PendingPause};
 pub(crate) use self::preview::{PreviewAttachmentHandle, PreviewSnapshot, PreviewUpdates};
 use self::preview::{PreviewNotification, SessionPreviews, emit_preview};
+use self::reconfigure::ChangeRequest;
 use crate::backend::{
     BackendSessionEvent, BackendSubscription, CameraBackend, CaptureHandle, FrameSink,
     PreferredPixelFormat, PreviewAttachment, PreviewViewId, SessionEventObserver, active_backend,
-    is_surface_supported,
 };
 use crate::camera::{CameraSubscription, EventReceiver};
-use crate::channel::{OneShot, StopFlag};
+use crate::channel::StopFlag;
 use crate::error::{CameraError, CameraErrorKind};
-use crate::format::{CameraSessionConfig, ResolvedCaptureConfig, select_camera_format};
+use crate::format::{CameraSessionConfig, ResolvedCaptureConfig};
 use crate::frame::Frame;
 use crate::geometry::{CameraViewFit, CameraViewMirror};
 use crate::types::{
@@ -64,67 +65,6 @@ impl ActiveInterruption {
             reconfigure_on_resume: false,
             recovering_reason: None,
         }
-    }
-}
-
-struct PendingSwitchWaiter {
-    target_state: CameraSessionState,
-    slot: Arc<OneShot<Result<(), CameraError>>>,
-}
-
-struct PendingSwitch {
-    generation: u64,
-    target_state: CameraSessionState,
-    waiters: Vec<PendingSwitchWaiter>,
-}
-
-impl PendingSwitch {
-    fn new(generation: u64, target_state: CameraSessionState) -> Self {
-        Self {
-            generation,
-            target_state,
-            waiters: Vec::new(),
-        }
-    }
-
-    fn settle_all(self, result: Result<(), CameraError>) {
-        for waiter in self.waiters {
-            waiter.slot.resolve(result.clone());
-        }
-    }
-
-    fn update_target(
-        &mut self,
-        target_state: CameraSessionState,
-    ) -> (
-        Arc<OneShot<Result<(), CameraError>>>,
-        Vec<PendingSwitchWaiter>,
-    ) {
-        let mut superseded = Vec::new();
-        if self.target_state != target_state {
-            self.target_state = target_state;
-            let mut kept = Vec::new();
-            for waiter in self.waiters.drain(..) {
-                if waiter.target_state == target_state {
-                    kept.push(waiter);
-                } else {
-                    superseded.push(waiter);
-                }
-            }
-            self.waiters = kept;
-        }
-        let slot = Arc::new(OneShot::new());
-        self.waiters.push(PendingSwitchWaiter {
-            target_state,
-            slot: slot.clone(),
-        });
-        (slot, superseded)
-    }
-}
-
-fn settle_waiters(waiters: Vec<PendingSwitchWaiter>, result: Result<(), CameraError>) {
-    for waiter in waiters {
-        waiter.slot.resolve(result.clone());
     }
 }
 
@@ -253,53 +193,6 @@ impl SessionData {
         let capture = self.release_all_ownership();
         let released = self.release_hardware(capture);
         (released, controls_reset, preview)
-    }
-}
-
-struct PendingSwitchGuard<'a> {
-    inner: &'a SessionInner,
-    generation: u64,
-    armed: bool,
-}
-
-impl<'a> PendingSwitchGuard<'a> {
-    fn new(inner: &'a SessionInner, generation: u64) -> Self {
-        Self {
-            inner,
-            generation,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for PendingSwitchGuard<'_> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let teardown = {
-            let mut data = self.inner.lock_data();
-            if !data.lifecycle.is_current(self.generation) || data.ownership.has_active_capture() {
-                return;
-            }
-            if data
-                .pending_switch
-                .as_ref()
-                .is_none_or(|pending| pending.generation != self.generation)
-            {
-                return;
-            }
-            data.abort_to_idle(self.inner.notifications())
-        };
-        let Some(teardown) = teardown else {
-            return;
-        };
-        let previous = teardown.previous;
-        teardown.finish_sync(previous);
     }
 }
 
@@ -718,300 +611,12 @@ impl CameraSession {
 
     /// Updates the session configuration and applies it immediately when capturing.
     pub async fn configure(&self, config: CameraSessionConfig) -> Result<(), CameraError> {
-        enum ConfigurePlan {
-            Done,
-            RestartStarting {
-                my_gen: u64,
-                config: CameraSessionConfig,
-                released: ReleasedHardware,
-                preview: Option<PreviewNotification>,
-            },
-            ResumeBackground {
-                my_gen: u64,
-                config: CameraSessionConfig,
-                resume_state: CameraSessionState,
-                reason: InterruptionReason,
-                released: ReleasedHardware,
-            },
-            UpdateActive {
-                current_gen: u64,
-                active_device_id: Option<String>,
-                capture: Option<Arc<dyn CaptureHandle>>,
-                has_pending_switch: bool,
-                config: CameraSessionConfig,
-            },
-        }
-
-        let plan = {
-            let mut data = self.inner.lock_data();
-            match data.lifecycle.state() {
-                CameraSessionState::Closed => return Err(closed_error()),
-                CameraSessionState::Idle => {
-                    data.config = config;
-                    ConfigurePlan::Done
-                }
-                CameraSessionState::Starting => {
-                    let (my_gen, released, preview) =
-                        data.begin_restart_starting(config.clone(), &self.inner.previews)?;
-                    ConfigurePlan::RestartStarting {
-                        my_gen,
-                        config,
-                        released,
-                        preview,
-                    }
-                }
-                CameraSessionState::Interrupted => {
-                    let resume_bg = !config.pause_in_background
-                        && data.interruption.is_some_and(|i| i.from_background);
-                    let recovering_reason = data
-                        .interruption
-                        .and_then(|i| i.recovering_reason)
-                        .or_else(|| resume_bg.then_some(InterruptionReason::Background));
-                    data.config = config.clone();
-                    if let Some(reason) = recovering_reason {
-                        let resume_state = data
-                            .interruption
-                            .map_or(CameraSessionState::Running, |i| i.resume_state);
-                        if let Some(interruption) = data.interruption.as_mut() {
-                            interruption.recovering_reason = Some(reason);
-                            interruption.reconfigure_on_resume = false;
-                        }
-                        let my_gen = data.lifecycle.advance_generation();
-                        let capture = data.release_all_ownership();
-                        let released = data.release_hardware(capture);
-                        ConfigurePlan::ResumeBackground {
-                            my_gen,
-                            config,
-                            resume_state,
-                            reason,
-                            released,
-                        }
-                    } else {
-                        if let Some(interruption) = data.interruption.as_mut() {
-                            interruption.reconfigure_on_resume = true;
-                        }
-                        ConfigurePlan::Done
-                    }
-                }
-                CameraSessionState::Running | CameraSessionState::Paused => {
-                    ConfigurePlan::UpdateActive {
-                        current_gen: data.lifecycle.generation(),
-                        active_device_id: data.active.as_ref().map(|a| a.device.id.clone()),
-                        capture: data.ownership.active_capture(),
-                        has_pending_switch: data.pending_switch.is_some(),
-                        config,
-                    }
-                }
-            }
-        };
-
-        let (current_gen, active_device_id, capture, has_pending_switch, config) = match plan {
-            ConfigurePlan::Done => return Ok(()),
-            ConfigurePlan::RestartStarting {
-                my_gen,
-                config,
-                released,
-                preview,
-            } => {
-                emit_preview(preview);
-                return self.restart_starting(my_gen, config, released).await;
-            }
-            ConfigurePlan::ResumeBackground {
-                my_gen,
-                config,
-                resume_state,
-                reason,
-                released,
-            } => {
-                return self
-                    .recover_interrupted_start(my_gen, config, resume_state, reason, released)
-                    .await;
-            }
-            ConfigurePlan::UpdateActive {
-                current_gen,
-                active_device_id,
-                capture,
-                has_pending_switch,
-                config,
-            } => (
-                current_gen,
-                active_device_id,
-                capture,
-                has_pending_switch,
-                config,
-            ),
-        };
-
-        let backend = active_backend();
-        preflight_access(&backend).await?;
-        let devices = backend.devices().await;
-        let resolved = select_camera_format(&devices, &config)?;
-
-        let pause_now = config.pause_in_background && is_backgrounded();
-        if !has_pending_switch
-            && capture.is_some()
-            && active_device_id.as_deref() == Some(resolved.device.id.as_str())
-        {
-            let my_gen = self
-                .inner
-                .lock_data()
-                .lifecycle
-                .advance_generation_if_current(current_gen)?;
-            let requested_stab = requested_stabilization(&resolved.device, &config);
-            let effective_stab = if let Some(capture) = capture {
-                match capture
-                    .reconfigure(resolved.format, resolved.fps, requested_stab)
-                    .await
-                {
-                    Ok(stab) => stab,
-                    Err(error) => {
-                        self.emit_error_if_current(my_gen, &error);
-                        return Err(error);
-                    }
-                }
-            } else {
-                requested_stab
-            };
-            let (controls_event, preview, events) = {
-                let mut data = self.inner.lock_data();
-                if !data.lifecycle.is_current(my_gen) {
-                    return Err(superseded_error());
-                }
-                data.config = config;
-                let controls_event = data
-                    .controls
-                    .apply_reconfigured(&resolved.device, effective_stab);
-                let preview = self
-                    .inner
-                    .previews
-                    .set_device_and_format(&resolved.device, resolved.format);
-                data.active = Some(resolved);
-                (controls_event, preview, self.inner.events.snapshot())
-            };
-            emit_preview(preview);
-            events.emit_controls(controls_event);
-            if pause_now {
-                self.ensure_lifecycle_watcher();
-                self.handle_app_lifecycle(Lifecycle::Background).await;
-            }
-            return Ok(());
-        }
-
-        self.replace_active_device(backend, config, resolved, current_gen)
-            .await?;
-        if pause_now {
-            self.ensure_lifecycle_watcher();
-            self.handle_app_lifecycle(Lifecycle::Background).await;
-        }
-        Ok(())
+        self.apply_change(ChangeRequest::Configure(config)).await
     }
 
     /// Switches the session to the explicit [`CameraDevice`] identified by `device_id`.
     pub async fn switch_device(&self, device_id: impl Into<String>) -> Result<(), CameraError> {
-        let device_id = device_id.into();
-        let (current_state, current_gen, active_device_id, has_live_capture, mut next_config) = {
-            let data = self.inner.lock_data();
-            if data.lifecycle.is_closed() {
-                return Err(closed_error());
-            }
-            (
-                data.lifecycle.state(),
-                data.lifecycle.generation(),
-                data.active.as_ref().map(|a| a.device.id.clone()),
-                data.ownership.has_active_capture() && data.pending_switch.is_none(),
-                data.config.clone(),
-            )
-        };
-
-        next_config.device_id = Some(device_id.clone());
-        next_config.format = None;
-        next_config.fps = None;
-
-        if current_state == CameraSessionState::Starting {
-            let (my_gen, released, preview) = self
-                .inner
-                .lock_data()
-                .begin_restart_starting(next_config.clone(), &self.inner.previews)?;
-            emit_preview(preview);
-            return self.restart_starting(my_gen, next_config, released).await;
-        }
-
-        let backend = active_backend();
-        if !is_surface_supported() || !backend.available().await {
-            return Err(CameraError::unavailable(
-                "live camera capture is unavailable on this platform",
-            ));
-        }
-
-        if matches!(
-            current_state,
-            CameraSessionState::Idle | CameraSessionState::Interrupted
-        ) {
-            let devices = backend.devices().await;
-            let _ = select_camera_format(&devices, &next_config)?;
-            let restart_recovery = {
-                let mut data = self.inner.lock_data();
-                if data.lifecycle.is_closed() {
-                    return Err(closed_error());
-                }
-                if data.lifecycle.generation() != current_gen {
-                    return Err(superseded_error());
-                }
-                data.config = next_config.clone();
-                if data.lifecycle.state() == CameraSessionState::Interrupted
-                    && let Some(interruption) = data.interruption.as_mut()
-                {
-                    if let Some(reason) = interruption.recovering_reason {
-                        let resume_state = interruption.resume_state;
-                        interruption.reconfigure_on_resume = false;
-                        let my_gen = data.lifecycle.advance_generation();
-                        let capture = data.release_all_ownership();
-                        let released = data.release_hardware(capture);
-                        Some((my_gen, resume_state, reason, released))
-                    } else {
-                        interruption.reconfigure_on_resume = true;
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some((my_gen, resume_state, reason, released)) = restart_recovery {
-                return self
-                    .recover_interrupted_start_with_backend(
-                        backend,
-                        my_gen,
-                        next_config,
-                        resume_state,
-                        reason,
-                        released,
-                    )
-                    .await;
-            }
-            return Ok(());
-        }
-
-        if has_live_capture && active_device_id.as_deref() == Some(device_id.as_str()) {
-            let mut data = self.inner.lock_data();
-            if data.lifecycle.is_closed() {
-                return Err(closed_error());
-            }
-            if data.lifecycle.generation() != current_gen {
-                return Err(superseded_error());
-            }
-            data.config = next_config;
-            if data.lifecycle.state() == CameraSessionState::Interrupted
-                && let Some(interruption) = data.interruption.as_mut()
-            {
-                interruption.reconfigure_on_resume = true;
-            }
-            return Ok(());
-        }
-
-        preflight_access(&backend).await?;
-        let devices = backend.devices().await;
-        let resolved = select_camera_format(&devices, &next_config)?;
-        self.replace_active_device(backend, next_config, resolved, current_gen)
+        self.apply_change(ChangeRequest::SwitchDevice(device_id.into()))
             .await
     }
 
@@ -1295,156 +900,6 @@ impl CameraSession {
         }
     }
 
-    async fn replace_active_device(
-        &self,
-        backend: Arc<dyn CameraBackend>,
-        next_config: CameraSessionConfig,
-        resolved: ResolvedCaptureConfig,
-        expected_gen: u64,
-    ) -> Result<(), CameraError> {
-        let attempt =
-            self.acquire_attempt(expected_gen.wrapping_add(1), &backend, &resolved.device.id)?;
-        let identity = attempt.identity();
-
-        let (my_gen, initial_target, old_released) = {
-            let mut data = self.inner.lock_data();
-            let my_gen = match data.lifecycle.advance_generation_if_current(expected_gen) {
-                Ok(my_gen) => my_gen,
-                Err(error) => {
-                    drop(data);
-                    drop(attempt);
-                    return Err(error);
-                }
-            };
-            let initial_target = data.pending_target_state(expected_gen, data.lifecycle.state());
-            let old_released = ReleasedHardware {
-                capture: data.stage_attempt(attempt),
-                pending_switch: data
-                    .pending_switch
-                    .replace(PendingSwitch::new(my_gen, initial_target)),
-                pending_pause: data.pending_pause.take(),
-            };
-            (my_gen, initial_target, old_released)
-        };
-
-        let mut switch_guard = PendingSwitchGuard::new(&self.inner, my_gen);
-        old_released.release_async().await;
-
-        let requested_stab = requested_stabilization(&resolved.device, &next_config);
-        let OpenedCapture {
-            staged,
-            controls: applied_controls,
-            paused: mut applied_paused,
-        } = self
-            .open_capture_for_generation(
-                &backend,
-                identity,
-                &resolved,
-                initial_target,
-                requested_stab,
-            )
-            .await?;
-
-        let (
-            state_transition,
-            controls_event,
-            interruption_event,
-            preview,
-            installed_capture,
-            pending_switch,
-            events,
-        ) = loop {
-            let desired_paused = {
-                let mut data = self.inner.lock_data();
-                if !data.lifecycle.is_current(my_gen) {
-                    return Err(superseded_error());
-                }
-                let desired_state = data.pending_target_state(my_gen, initial_target);
-                let desired_paused = desired_state == CameraSessionState::Paused;
-                if desired_paused != applied_paused {
-                    Some(desired_paused)
-                } else {
-                    let preview_rotation = staged.handle().preview_rotation();
-                    let installed = match data.commit_capture(staged, applied_paused) {
-                        Ok(installed) => installed,
-                        Err(rejected) => {
-                            drop(data);
-                            drop(rejected);
-                            return Err(superseded_error());
-                        }
-                    };
-                    let pending_switch = data.pending_switch.take();
-                    data.config = next_config;
-                    let controls_event = data.controls.replace_snapshot(applied_controls);
-                    let preview = self.inner.previews.set_active(
-                        &resolved.device,
-                        resolved.format,
-                        preview_rotation,
-                    );
-                    data.active = Some(resolved);
-                    let previous_state = data.lifecycle.state();
-                    let startup_interruption = data.pending_startup_interruption.take();
-                    let (state_transition, interruption_event) = if let Some(reason) =
-                        startup_interruption
-                    {
-                        let _ = data
-                            .lifecycle
-                            .commit_state_for_generation(my_gen, CameraSessionState::Interrupted);
-                        data.interruption = Some(ActiveInterruption::new(desired_state, false));
-                        (
-                            None,
-                            Some((
-                                CameraStateEvent::new(
-                                    previous_state,
-                                    CameraSessionState::Interrupted,
-                                ),
-                                reason,
-                            )),
-                        )
-                    } else {
-                        let state_transition = data
-                            .lifecycle
-                            .commit_state_for_generation(my_gen, desired_state);
-                        (state_transition, None)
-                    };
-                    break (
-                        state_transition,
-                        controls_event,
-                        interruption_event,
-                        preview,
-                        installed,
-                        pending_switch,
-                        self.inner.events.snapshot(),
-                    );
-                }
-            };
-            if let Some(desired_paused) = desired_paused {
-                if let Err(error) = staged.handle().set_paused(desired_paused).await {
-                    drop(staged);
-                    return self.fail_start_if_current(my_gen, error);
-                }
-                applied_paused = desired_paused;
-            }
-        };
-
-        switch_guard.disarm();
-        installed_capture.on_previews_changed();
-        emit_preview(preview);
-        if let Some(transition) = state_transition {
-            events.emit_state(transition);
-        }
-        events.emit_controls(controls_event);
-        if let Some((transition, reason)) = interruption_event {
-            events.emit_state(transition);
-            events.emit_interrupted(true, reason);
-        }
-        if let Some(pending) = pending_switch {
-            pending.settle_all(Ok(()));
-        }
-
-        Ok(())
-    }
-
     async fn reconcile_interruption_pause(
         &self,
         capture: Arc<dyn CaptureHandle>,
@@ -1476,17 +931,6 @@ impl CameraSession {
             target,
         ));
         events.emit_interrupted(false, reason);
-    }
-
-    fn emit_error_if_current(&self, expected_gen: u64, error: &CameraError) {
-        let events = {
-            let data = self.inner.lock_data();
-            if !data.lifecycle.is_current(expected_gen) {
-                return;
-            }
-            self.inner.events.snapshot()
-        };
-        events.emit_error(error);
     }
 
     fn acquire_attempt(

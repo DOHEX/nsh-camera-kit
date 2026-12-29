@@ -1,4 +1,8 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 
 use super::controls::{requested_stabilization, restore_to_capture};
 use super::events::{EventDispatcher, SessionEvents};
@@ -10,8 +14,8 @@ use super::pause::{
 };
 use super::preview::{PreviewNotification, SessionPreviews, emit_preview};
 use super::{
-    ActiveInterruption, CameraSession, PendingSwitch, PendingSwitchWaiter, SessionData,
-    SessionInner, closed_error, is_backgrounded, settle_waiters, superseded_error,
+    ActiveInterruption, CameraSession, SessionData, SessionInner, closed_error, is_backgrounded,
+    superseded_error,
 };
 use crate::backend::{
     CameraBackend, CaptureHandle, CaptureStartRequest, active_backend, is_surface_supported,
@@ -23,6 +27,159 @@ use crate::types::{
     Authorization, CameraControlsEvent, CameraSessionState, CameraStateEvent, InterruptionReason,
     StabilizationMode,
 };
+
+static NEXT_SWITCH_WAITER_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) struct PendingSwitchWaiter {
+    id: u64,
+    target_state: CameraSessionState,
+    slot: Arc<OneShot<Result<(), CameraError>>>,
+}
+
+pub(super) struct SwitchWaitRegistration {
+    pub(super) waiter_id: u64,
+    pub(super) slot: Arc<OneShot<Result<(), CameraError>>>,
+    pub(super) superseded: Vec<PendingSwitchWaiter>,
+}
+
+pub(super) fn settle_switch_waiters(
+    waiters: Vec<PendingSwitchWaiter>,
+    result: Result<(), CameraError>,
+) {
+    for waiter in waiters {
+        waiter.slot.resolve(result.clone());
+    }
+}
+
+pub(super) struct PendingSwitch {
+    pub(super) generation: u64,
+    pub(super) target_state: CameraSessionState,
+    waiters: Vec<PendingSwitchWaiter>,
+}
+
+impl PendingSwitch {
+    pub(super) fn new(generation: u64, target_state: CameraSessionState) -> Self {
+        Self {
+            generation,
+            target_state,
+            waiters: Vec::new(),
+        }
+    }
+
+    pub(super) fn handoff(mut self, next_generation: u64) -> Self {
+        self.generation = next_generation;
+        self
+    }
+
+    pub(super) fn settle_all(self, result: Result<(), CameraError>) {
+        settle_switch_waiters(self.waiters, result);
+    }
+
+    pub(super) fn remove_waiter(&mut self, waiter_id: u64) {
+        self.waiters.retain(|waiter| waiter.id != waiter_id);
+    }
+
+    pub(super) fn update_target(
+        &mut self,
+        target_state: CameraSessionState,
+    ) -> SwitchWaitRegistration {
+        let mut superseded = Vec::new();
+        if self.target_state != target_state {
+            self.target_state = target_state;
+            let mut kept = Vec::new();
+            for waiter in self.waiters.drain(..) {
+                if waiter.target_state == target_state {
+                    kept.push(waiter);
+                } else {
+                    superseded.push(waiter);
+                }
+            }
+            self.waiters = kept;
+        }
+        let waiter_id = NEXT_SWITCH_WAITER_ID.fetch_add(1, Ordering::Relaxed);
+        let slot = Arc::new(OneShot::new());
+        self.waiters.push(PendingSwitchWaiter {
+            id: waiter_id,
+            target_state,
+            slot: slot.clone(),
+        });
+        SwitchWaitRegistration {
+            waiter_id,
+            slot,
+            superseded,
+        }
+    }
+}
+
+struct SwitchWaitFuture<'a> {
+    inner: &'a SessionInner,
+    waiter_id: u64,
+    slot: Arc<OneShot<Result<(), CameraError>>>,
+}
+
+impl Future for SwitchWaitFuture<'_> {
+    type Output = Result<(), CameraError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.slot.poll_wait(cx)
+    }
+}
+
+impl Drop for SwitchWaitFuture<'_> {
+    fn drop(&mut self) {
+        let mut data = self.inner.lock_data();
+        if let Some(pending) = data.pending_switch.as_mut() {
+            pending.remove_waiter(self.waiter_id);
+        }
+    }
+}
+
+struct PendingSwitchGuard<'a> {
+    inner: &'a SessionInner,
+    generation: u64,
+    armed: bool,
+}
+
+impl<'a> PendingSwitchGuard<'a> {
+    fn new(inner: &'a SessionInner, generation: u64) -> Self {
+        Self {
+            inner,
+            generation,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingSwitchGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let teardown = {
+            let mut data = self.inner.lock_data();
+            if !data.lifecycle.is_current(self.generation) || data.ownership.has_active_capture() {
+                return;
+            }
+            if data
+                .pending_switch
+                .as_ref()
+                .is_none_or(|pending| pending.generation != self.generation)
+            {
+                return;
+            }
+            data.abort_to_idle(self.inner.notifications())
+        };
+        let Some(teardown) = teardown else {
+            return;
+        };
+        let previous = teardown.previous;
+        teardown.finish_sync(previous);
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct SessionNotifications<'a> {
@@ -63,19 +220,6 @@ impl LifecycleState {
     pub(super) fn advance_generation(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.generation
-    }
-
-    pub(super) fn advance_generation_if_current(
-        &mut self,
-        expected: u64,
-    ) -> Result<u64, CameraError> {
-        if self.is_closed() {
-            return Err(closed_error());
-        }
-        if self.generation != expected {
-            return Err(superseded_error());
-        }
-        Ok(self.advance_generation())
     }
 
     pub(super) fn transition_with_new_generation(
@@ -260,7 +404,8 @@ impl IdleTeardown {
         Err(error)
     }
 
-    pub(super) fn finish_runtime_error(self, error: &CameraError) {
+    pub(super) fn finish_runtime_error(mut self, error: &CameraError) {
+        self.released.settle_pending(Err(error.clone()));
         self.released.release_sync();
         self.notifications.emit_with_error(self.previous, error);
     }
@@ -332,6 +477,7 @@ pub(super) enum StopDecision {
 pub(super) enum PauseDecision {
     AlreadyInState,
     AwaitPendingSwitch {
+        waiter_id: u64,
         slot: Arc<OneShot<Result<(), CameraError>>>,
         superseded: Vec<PendingSwitchWaiter>,
     },
@@ -341,6 +487,62 @@ pub(super) enum PauseDecision {
         slot: Arc<OneShot<Result<(), CameraError>>>,
         superseded: Vec<PauseWaiter>,
     },
+}
+
+pub(super) struct InterruptedRecovery {
+    pub(super) my_gen: u64,
+    pub(super) config: CameraSessionConfig,
+    pub(super) resume_state: CameraSessionState,
+    pub(super) reason: InterruptionReason,
+    pub(super) released: ReleasedHardware,
+}
+
+pub(super) enum InterruptedChangeOutcome {
+    Deferred,
+    Recover(Box<InterruptedRecovery>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StageReplacementRejection {
+    Closed,
+    Superseded,
+    Interrupted,
+}
+
+pub(super) struct StagedReplacement {
+    generation: u64,
+    initial_target: CameraSessionState,
+    old_released: ReleasedHardware,
+}
+
+pub(super) struct PendingReplacement {
+    opened: OpenedCapture,
+    config: CameraSessionConfig,
+    resolved: ResolvedCaptureConfig,
+}
+
+pub(super) enum ReplacementCommitStep {
+    ReconcilePause { desired_paused: bool },
+    Committed(Box<ReplacementCommit>),
+}
+
+pub(super) struct ReplacementCommit {
+    commit: StartCommit,
+    pending_switch: Option<PendingSwitch>,
+}
+
+impl ReplacementCommit {
+    fn finish(self) {
+        self.commit.finish(None);
+        if let Some(pending) = self.pending_switch {
+            pending.settle_all(Ok(()));
+        }
+    }
+}
+
+pub(super) enum ReplaceCaptureOutcome {
+    Applied,
+    Interrupted,
 }
 
 pub(super) struct OpenedCapture {
@@ -379,6 +581,7 @@ struct BackgroundSuspensionTarget {
     resolved: ResolvedCaptureConfig,
     resume_state: CameraSessionState,
     requested_stab: StabilizationMode,
+    next_config: Option<CameraSessionConfig>,
 }
 
 struct BackgroundSuspensionCommit {
@@ -387,6 +590,7 @@ struct BackgroundSuspensionCommit {
     controls_event: Option<CameraControlsEvent>,
     preview: Option<PreviewNotification>,
     previous_released: ReleasedCapture,
+    pending_switch: Option<PendingSwitch>,
     events: EventDispatcher,
 }
 
@@ -402,6 +606,9 @@ impl BackgroundSuspensionCommit {
                 .emit_interrupted(true, InterruptionReason::Background);
         }
         self.events.emit_controls(self.controls_event);
+        if let Some(pending) = self.pending_switch {
+            pending.settle_all(Err(superseded_error()));
+        }
     }
 }
 
@@ -599,8 +806,12 @@ impl SessionData {
                 if let Some(pending) = self.pending_switch.as_mut()
                     && pending.generation == current_gen
                 {
-                    let (slot, superseded) = pending.update_target(target_state);
-                    Ok(PauseDecision::AwaitPendingSwitch { slot, superseded })
+                    let reg = pending.update_target(target_state);
+                    Ok(PauseDecision::AwaitPendingSwitch {
+                        waiter_id: reg.waiter_id,
+                        slot: reg.slot,
+                        superseded: reg.superseded,
+                    })
                 } else if self.pending_pause.is_none()
                     && self.lifecycle.state() == target_state
                     && self.hardware_paused == HardwarePauseState::Known(paused)
@@ -715,6 +926,44 @@ impl SessionData {
         Ok((my_gen, released, preview))
     }
 
+    pub(super) fn accept_interrupted_change(
+        &mut self,
+        config: CameraSessionConfig,
+    ) -> InterruptedChangeOutcome {
+        let resume_bg =
+            !config.pause_in_background && self.interruption.is_some_and(|i| i.from_background);
+        let recovering_reason = self
+            .interruption
+            .and_then(|i| i.recovering_reason)
+            .or_else(|| resume_bg.then_some(InterruptionReason::Background));
+        self.config = config.clone();
+        if let Some(reason) = recovering_reason {
+            let resume_state = self
+                .interruption
+                .map_or(CameraSessionState::Running, |i| i.resume_state);
+            if let Some(interruption) = self.interruption.as_mut() {
+                interruption.recovering_reason = Some(reason);
+                interruption.reconfigure_on_resume = false;
+            }
+            let my_gen = self.lifecycle.advance_generation();
+            let capture = self.release_all_ownership();
+            let released = self.release_hardware(capture);
+            InterruptedChangeOutcome::Recover(Box::new(InterruptedRecovery {
+                my_gen,
+                config,
+                resume_state,
+                reason,
+                released,
+            }))
+        } else {
+            self.lifecycle.advance_generation();
+            if let Some(interruption) = self.interruption.as_mut() {
+                interruption.reconfigure_on_resume = true;
+            }
+            InterruptedChangeOutcome::Deferred
+        }
+    }
+
     pub(super) fn stage_attempt_for_generation(
         &mut self,
         my_gen: u64,
@@ -727,7 +976,55 @@ impl SessionData {
         Some(self.stage_attempt(attempt))
     }
 
-    fn commit_started_capture(
+    pub(super) fn stage_capture_replacement(
+        &mut self,
+        expected_gen: u64,
+        attempt: &mut Option<CaptureAttempt>,
+    ) -> Result<StagedReplacement, StageReplacementRejection> {
+        if self.lifecycle.is_closed() {
+            return Err(StageReplacementRejection::Closed);
+        }
+        if self.lifecycle.generation() != expected_gen {
+            return Err(StageReplacementRejection::Superseded);
+        }
+        match self.lifecycle.state() {
+            CameraSessionState::Running | CameraSessionState::Paused => {}
+            CameraSessionState::Interrupted => {
+                return Err(StageReplacementRejection::Interrupted);
+            }
+            CameraSessionState::Idle
+            | CameraSessionState::Starting
+            | CameraSessionState::Closed => {
+                return Err(StageReplacementRejection::Superseded);
+            }
+        }
+        let attempt = attempt.take().expect("capture attempt still held");
+        let my_gen = self.lifecycle.advance_generation();
+        debug_assert_eq!(my_gen, attempt.identity().generation);
+        let initial_target = self.pending_target_state(expected_gen, self.lifecycle.state());
+        let mut stale_switch = None;
+        let next_switch = match self.pending_switch.take() {
+            Some(existing) if existing.generation == expected_gen => existing.handoff(my_gen),
+            Some(stale) => {
+                stale_switch = Some(stale);
+                PendingSwitch::new(my_gen, initial_target)
+            }
+            None => PendingSwitch::new(my_gen, initial_target),
+        };
+        self.pending_switch = Some(next_switch);
+        let old_released = ReleasedHardware {
+            capture: self.stage_attempt(attempt),
+            pending_switch: stale_switch,
+            pending_pause: self.pending_pause.take(),
+        };
+        Ok(StagedReplacement {
+            generation: my_gen,
+            initial_target,
+            old_released,
+        })
+    }
+
+    fn commit_capture_transition(
         &mut self,
         my_gen: u64,
         opened: OpenedCapture,
@@ -767,6 +1064,64 @@ impl SessionData {
         })
     }
 
+    pub(super) fn try_commit_replacement_capture(
+        &mut self,
+        my_gen: u64,
+        pending: &mut Option<PendingReplacement>,
+        initial_target: CameraSessionState,
+        notifications: SessionNotifications<'_>,
+    ) -> Result<ReplacementCommitStep, CameraError> {
+        if !self.lifecycle.is_current(my_gen) {
+            return Err(superseded_error());
+        }
+        let desired_state = self.pending_target_state(my_gen, initial_target);
+        let desired_paused = desired_state == CameraSessionState::Paused;
+        let current_paused = pending
+            .as_ref()
+            .expect("pending replacement still held")
+            .opened
+            .paused;
+        if desired_paused != current_paused {
+            return Ok(ReplacementCommitStep::ReconcilePause { desired_paused });
+        }
+        let PendingReplacement {
+            opened,
+            config,
+            resolved,
+        } = pending.take().expect("pending replacement still held");
+        let controls = opened.controls;
+        let paused = opened.paused;
+        let commit = match self.commit_capture_transition(
+            my_gen,
+            opened,
+            resolved.clone(),
+            desired_state,
+            notifications,
+        ) {
+            Ok(commit) => commit,
+            Err(rejected) => {
+                *pending = Some(PendingReplacement {
+                    opened: OpenedCapture {
+                        staged: rejected,
+                        controls,
+                        paused,
+                    },
+                    config,
+                    resolved,
+                });
+                return Err(superseded_error());
+            }
+        };
+        self.config = config;
+        let pending_switch = self.pending_switch.take();
+        Ok(ReplacementCommitStep::Committed(Box::new(
+            ReplacementCommit {
+                commit,
+                pending_switch,
+            },
+        )))
+    }
+
     fn commit_background_suspension(
         &mut self,
         my_gen: u64,
@@ -776,6 +1131,11 @@ impl SessionData {
     ) -> Result<BackgroundSuspensionCommit, DeviceWatch> {
         if !self.lifecycle.is_current(my_gen) {
             return Err(watch);
+        }
+        let resume_state = self.pending_target_state(my_gen, target.resume_state);
+        let pending_switch = self.pending_switch.take();
+        if let Some(config) = target.next_config {
+            self.config = config;
         }
         let already_bg_interrupted = self.lifecycle.state() == CameraSessionState::Interrupted
             && self.interruption.is_some_and(|i| i.from_background);
@@ -790,13 +1150,14 @@ impl SessionData {
             .set_device_and_format(&target.resolved.device, target.resolved.format);
         self.active = Some(target.resolved);
         let previous_released = self.watch_only(watch);
-        self.interruption = Some(ActiveInterruption::new(target.resume_state, true));
+        self.interruption = Some(ActiveInterruption::new(resume_state, true));
         Ok(BackgroundSuspensionCommit {
             transition,
             emit_interrupted: !already_bg_interrupted,
             controls_event,
             preview,
             previous_released,
+            pending_switch,
             events: notifications.events.snapshot(),
         })
     }
@@ -830,12 +1191,19 @@ impl SessionInner {
     }
 }
 
-pub(super) async fn preflight_access(backend: &Arc<dyn CameraBackend>) -> Result<(), CameraError> {
+pub(super) async fn ensure_backend_available(
+    backend: &Arc<dyn CameraBackend>,
+) -> Result<(), CameraError> {
     if !is_surface_supported() || !backend.available().await {
         return Err(CameraError::unavailable(
             "live camera capture is unavailable on this platform",
         ));
     }
+    Ok(())
+}
+
+pub(super) async fn preflight_access(backend: &Arc<dyn CameraBackend>) -> Result<(), CameraError> {
+    ensure_backend_available(backend).await?;
     match backend.authorization().await {
         Authorization::Granted => Ok(()),
         Authorization::NotDetermined => Err(CameraError::new(
@@ -930,9 +1298,18 @@ impl CameraSession {
         let decision = self.inner.lock_data().begin_pause_change(paused)?;
         match decision {
             PauseDecision::AlreadyInState => Ok(()),
-            PauseDecision::AwaitPendingSwitch { slot, superseded } => {
-                settle_waiters(superseded, Err(superseded_error()));
-                slot.wait().await
+            PauseDecision::AwaitPendingSwitch {
+                waiter_id,
+                slot,
+                superseded,
+            } => {
+                settle_switch_waiters(superseded, Err(superseded_error()));
+                SwitchWaitFuture {
+                    inner: &self.inner,
+                    waiter_id,
+                    slot,
+                }
+                .await
             }
             PauseDecision::AwaitPendingPause {
                 capture_epoch,
@@ -1078,6 +1455,7 @@ impl CameraSession {
                     resolved,
                     resume_state: target_state,
                     requested_stab,
+                    next_config: None,
                 },
             );
         }
@@ -1117,11 +1495,12 @@ impl CameraSession {
                     resolved,
                     resume_state: target_state,
                     requested_stab,
+                    next_config: None,
                 },
             );
         }
 
-        let commit_result = self.inner.lock_data().commit_started_capture(
+        let commit_result = self.inner.lock_data().commit_capture_transition(
             my_gen,
             opened,
             resolved,
@@ -1138,6 +1517,146 @@ impl CameraSession {
 
         commit.finish(ended_interruption);
         Ok(())
+    }
+
+    pub(super) async fn replace_capture(
+        &self,
+        backend: Arc<dyn CameraBackend>,
+        expected_gen: u64,
+        next_config: CameraSessionConfig,
+        resolved: ResolvedCaptureConfig,
+    ) -> Result<ReplaceCaptureOutcome, CameraError> {
+        let attempt =
+            self.acquire_attempt(expected_gen.wrapping_add(1), &backend, &resolved.device.id)?;
+        let identity = attempt.identity();
+        let mut attempt = Some(attempt);
+
+        let staged_replacement = self
+            .inner
+            .lock_data()
+            .stage_capture_replacement(expected_gen, &mut attempt);
+        let StagedReplacement {
+            generation: my_gen,
+            initial_target,
+            old_released,
+        } = match staged_replacement {
+            Ok(staged) => staged,
+            Err(rejection) => {
+                drop(attempt);
+                return match rejection {
+                    StageReplacementRejection::Closed => Err(closed_error()),
+                    StageReplacementRejection::Superseded => Err(superseded_error()),
+                    StageReplacementRejection::Interrupted => {
+                        Ok(ReplaceCaptureOutcome::Interrupted)
+                    }
+                };
+            }
+        };
+
+        let mut switch_guard = PendingSwitchGuard::new(&self.inner, my_gen);
+        old_released.release_async().await;
+        if !self.is_current_generation(my_gen) {
+            return Err(superseded_error());
+        }
+
+        let requested_stab = requested_stabilization(&resolved.device, &next_config);
+        if next_config.pause_in_background && is_backgrounded() {
+            return self.finish_replacement_in_background(
+                my_gen,
+                &backend,
+                BackgroundSuspensionTarget {
+                    resolved,
+                    resume_state: initial_target,
+                    requested_stab,
+                    next_config: Some(next_config),
+                },
+                &mut switch_guard,
+            );
+        }
+
+        let opened = self
+            .open_capture_for_generation(
+                &backend,
+                identity,
+                &resolved,
+                initial_target,
+                requested_stab,
+            )
+            .await?;
+
+        if next_config.pause_in_background && is_backgrounded() {
+            drop(opened);
+            return self.finish_replacement_in_background(
+                my_gen,
+                &backend,
+                BackgroundSuspensionTarget {
+                    resolved,
+                    resume_state: initial_target,
+                    requested_stab,
+                    next_config: Some(next_config),
+                },
+                &mut switch_guard,
+            );
+        }
+
+        let mut pending = Some(PendingReplacement {
+            opened,
+            config: next_config,
+            resolved,
+        });
+
+        let commit = loop {
+            let step = self.inner.lock_data().try_commit_replacement_capture(
+                my_gen,
+                &mut pending,
+                initial_target,
+                self.inner.notifications(),
+            );
+            match step {
+                Ok(ReplacementCommitStep::Committed(commit)) => break *commit,
+                Ok(ReplacementCommitStep::ReconcilePause { desired_paused }) => {
+                    let handle = pending
+                        .as_ref()
+                        .expect("pending replacement still held")
+                        .opened
+                        .staged
+                        .handle()
+                        .clone();
+                    if let Err(error) = handle.set_paused(desired_paused).await {
+                        drop(pending);
+                        return self
+                            .fail_start_if_current(my_gen, error)
+                            .map(|()| ReplaceCaptureOutcome::Applied);
+                    }
+                    pending
+                        .as_mut()
+                        .expect("pending replacement still held")
+                        .opened
+                        .paused = desired_paused;
+                }
+                Err(error) => {
+                    drop(pending);
+                    return Err(error);
+                }
+            }
+        };
+
+        switch_guard.disarm();
+        commit.finish();
+        Ok(ReplaceCaptureOutcome::Applied)
+    }
+
+    fn finish_replacement_in_background(
+        &self,
+        my_gen: u64,
+        backend: &Arc<dyn CameraBackend>,
+        target: BackgroundSuspensionTarget,
+        switch_guard: &mut PendingSwitchGuard<'_>,
+    ) -> Result<ReplaceCaptureOutcome, CameraError> {
+        self.ensure_lifecycle_watcher();
+        let result = self.suspend_into_background(my_gen, backend, target);
+        switch_guard.disarm();
+        result.map(|()| ReplaceCaptureOutcome::Applied)
     }
 
     fn suspend_into_background(
@@ -1175,9 +1694,10 @@ impl CameraSession {
         let my_gen = identity.generation;
         let initially_paused = {
             let mut data = self.inner.lock_data();
-            if data.lifecycle.is_current(my_gen) {
-                data.pending_startup_interruption = None;
+            if !data.lifecycle.is_current(my_gen) {
+                return Err(superseded_error());
             }
+            data.pending_startup_interruption = None;
             data.pending_target_state(my_gen, target_state) == CameraSessionState::Paused
         };
         let observer = self.make_backend_event_observer(identity.capture_token);
@@ -1232,36 +1752,10 @@ impl CameraSession {
             return Err(superseded_error());
         }
 
-        let mut applied_paused = initially_paused;
-        loop {
-            let desired_paused = {
-                let data = self.inner.lock_data();
-                if !data.lifecycle.is_current(my_gen) {
-                    return Err(superseded_error());
-                }
-                let desired_state = data.pending_target_state(my_gen, target_state);
-                desired_state == CameraSessionState::Paused
-            };
-            if desired_paused == applied_paused {
-                break;
-            }
-            if let Err(error) = capture.handle().set_paused(desired_paused).await {
-                drop(capture);
-                return self
-                    .fail_start_if_current(my_gen, error)
-                    .map(|()| unreachable!());
-            }
-            applied_paused = desired_paused;
-        }
-
-        if !self.is_current_generation(my_gen) {
-            return Err(superseded_error());
-        }
-
         Ok(OpenedCapture {
             staged: capture,
             controls: applied_controls,
-            paused: applied_paused,
+            paused: initially_paused,
         })
     }
 }
@@ -1495,13 +1989,6 @@ mod tests {
                 .leave_interrupted(CameraSessionState::Running)
                 .is_none()
         );
-        assert_eq!(
-            lifecycle
-                .advance_generation_if_current(closed_gen)
-                .unwrap_err()
-                .code(),
-            EIO
-        );
         assert_eq!(lifecycle.state(), CameraSessionState::Closed);
     }
 
@@ -1596,7 +2083,7 @@ mod tests {
             paused: false,
         };
 
-        let commit_result = session.inner.lock_data().commit_started_capture(
+        let commit_result = session.inner.lock_data().commit_capture_transition(
             stale_gen,
             opened,
             resolved.clone(),
@@ -1617,6 +2104,7 @@ mod tests {
                     resolved,
                     resume_state: CameraSessionState::Running,
                     requested_stab: StabilizationMode::Off,
+                    next_config: None,
                 },
             )
             .unwrap_err();
