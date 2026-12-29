@@ -143,6 +143,13 @@ impl StagedCapture {
     fn take_handle(&mut self) -> Arc<dyn CaptureHandle> {
         self.capture.take().expect("staged capture still held")
     }
+
+    pub(super) async fn release_async(mut self) {
+        if let Some(capture) = self.capture.as_ref() {
+            let _ = capture.stop().await;
+        }
+        self.capture = None;
+    }
 }
 
 impl Drop for StagedCapture {

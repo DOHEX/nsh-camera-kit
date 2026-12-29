@@ -25,6 +25,7 @@ fn AvailabilityProbe() -> impl IntoElement {
         .content(move || view().flex_1().child(text(status)))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn block_on_ready<F: Future>(future: F) -> F::Output {
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
@@ -50,14 +51,50 @@ fn available_returns_false_outside_engine() {
 }
 
 #[cfg(target_os = "linux")]
+fn block_on<F: Future>(future: F) -> F::Output {
+    use std::sync::Arc;
+    use std::task::Wake;
+    use std::thread::{self, Thread};
+    use std::time::{Duration, Instant};
+
+    struct ThreadWaker(Thread);
+
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let mut future = pin!(future);
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+            return value;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for async camera future"
+        );
+        thread::park_timeout(remaining);
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn linux_v4l2_backend_discovers_devices_and_handles_capture_and_ebusy() {
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
-    let devices = block_on_ready(Camera::devices());
-    let available = block_on_ready(Camera::available());
-    let auth = block_on_ready(Camera::authorization());
+    let devices = block_on(Camera::devices());
+    let available = block_on(Camera::available());
+    let auth = block_on(Camera::authorization());
     assert!(matches!(
         auth,
         Authorization::Granted | Authorization::Denied
@@ -66,7 +103,7 @@ fn linux_v4l2_backend_discovers_devices_and_handles_capture_and_ebusy() {
         available,
         !devices.is_empty() || auth == Authorization::Denied
     );
-    assert_eq!(block_on_ready(Camera::request_authorization()), auth);
+    assert_eq!(block_on(Camera::request_authorization()), auth);
 
     for device in &devices {
         assert!(!device.id.is_empty());
@@ -85,7 +122,7 @@ fn linux_v4l2_backend_discovers_devices_and_handles_capture_and_ebusy() {
     let missing = nsh_camera_kit::CameraSession::new(
         nsh_camera_kit::CameraSessionConfig::new().with_device_id("v4l2:nonexistent-device-id"),
     );
-    let missing_err = block_on_ready(missing.start()).unwrap_err();
+    let missing_err = block_on(missing.start()).unwrap_err();
     if available && auth == Authorization::Granted {
         assert_eq!(missing_err.kind(), CameraErrorKind::DeviceNotFound);
         assert_eq!(missing_err.code(), ENOENT);
@@ -109,12 +146,12 @@ fn linux_v4l2_backend_discovers_devices_and_handles_capture_and_ebusy() {
             seen_cb.1.notify_all();
         });
 
-        match block_on_ready(session.start()) {
+        match block_on(session.start()) {
             Ok(()) => {
                 let competing = nsh_camera_kit::CameraSession::new(
                     nsh_camera_kit::CameraSessionConfig::new().with_device_id(first.id.clone()),
                 );
-                let busy = block_on_ready(competing.start()).unwrap_err();
+                let busy = block_on(competing.start()).unwrap_err();
                 assert_eq!(busy.kind(), CameraErrorKind::Busy);
                 assert_eq!(busy.code(), EBUSY);
 
@@ -131,8 +168,8 @@ fn linux_v4l2_backend_discovers_devices_and_handles_capture_and_ebusy() {
                 assert!(*count > 0, "expected at least one real V4L2 frame");
                 drop(count);
 
-                block_on_ready(session.pause()).unwrap();
-                block_on_ready(session.stop()).unwrap();
+                block_on(session.pause()).unwrap();
+                block_on(session.stop()).unwrap();
             }
             Err(error) => {
                 assert_eq!(error.code(), EBUSY);

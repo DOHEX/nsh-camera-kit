@@ -16,6 +16,7 @@ static NEXT_OBSERVER_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 struct V4l2State {
+    initialized: bool,
     discovered: Vec<DiscoveredV4l2Device>,
     all_permission_denied: bool,
     observers: Vec<(u64, DevicesObserver)>,
@@ -23,6 +24,7 @@ struct V4l2State {
 
 pub(crate) struct V4l2CaptureProvider {
     state: Mutex<V4l2State>,
+    refresh_lock: Mutex<()>,
     hotplug: OnceLock<Option<HotplugWatcher>>,
 }
 
@@ -33,9 +35,9 @@ impl V4l2CaptureProvider {
             .get_or_init(|| {
                 let provider = Arc::new(Self {
                     state: Mutex::new(V4l2State::default()),
+                    refresh_lock: Mutex::new(()),
                     hotplug: OnceLock::new(),
                 });
-                provider.refresh();
                 provider.ensure_hotplug();
                 provider
             })
@@ -66,6 +68,10 @@ impl V4l2CaptureProvider {
     }
 
     pub(crate) fn refresh(&self) -> Vec<CameraDevice> {
+        let _refresh_guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let snapshot = discover_v4l2_devices();
         let next_devices: Vec<CameraDevice> = snapshot
             .devices
@@ -74,13 +80,16 @@ impl V4l2CaptureProvider {
             .collect();
         let notified = {
             let mut state = self.lock();
+            let was_initialized = state.initialized;
+            state.initialized = true;
             let prev_devices: Vec<&CameraDevice> =
                 state.discovered.iter().map(|entry| &entry.device).collect();
-            let changed = prev_devices.len() != next_devices.len()
-                || prev_devices
-                    .iter()
-                    .zip(&next_devices)
-                    .any(|(prev, next)| *prev != next);
+            let changed = was_initialized
+                && (prev_devices.len() != next_devices.len()
+                    || prev_devices
+                        .iter()
+                        .zip(&next_devices)
+                        .any(|(prev, next)| *prev != next));
             state.discovered = snapshot.devices;
             state.all_permission_denied = snapshot.all_permission_denied;
             if changed {
@@ -93,6 +102,7 @@ impl V4l2CaptureProvider {
                 Vec::new()
             }
         };
+        drop(_refresh_guard);
         for observer in notified {
             observer(next_devices.clone());
         }

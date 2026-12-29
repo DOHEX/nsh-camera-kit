@@ -397,9 +397,9 @@ impl IdleTeardown {
         self.notifications.emit(self.previous);
     }
 
-    fn finish_failure(mut self, error: CameraError) -> Result<(), CameraError> {
+    async fn finish_failure(mut self, error: CameraError) -> Result<(), CameraError> {
         self.released.settle_pending(Err(error.clone()));
-        self.released.release_sync();
+        self.released.release_async().await;
         self.notifications.emit_with_error(self.previous, &error);
         Err(error)
     }
@@ -595,8 +595,8 @@ struct BackgroundSuspensionCommit {
 }
 
 impl BackgroundSuspensionCommit {
-    fn finish(self) {
-        self.previous_released.release_sync();
+    async fn finish(self) {
+        self.previous_released.release_async().await;
         emit_preview(self.preview);
         if let Some(state_event) = self.transition {
             self.events.emit_state(state_event);
@@ -1388,7 +1388,7 @@ impl CameraSession {
         self.inner.lock_data().lifecycle.is_current(expected)
     }
 
-    pub(super) fn fail_start_if_current(
+    pub(super) async fn fail_start_if_current(
         &self,
         my_gen: u64,
         error: CameraError,
@@ -1400,7 +1400,7 @@ impl CameraSession {
         let Some(teardown) = teardown else {
             return Err(superseded_error());
         };
-        teardown.finish_failure(error)
+        teardown.finish_failure(error).await
     }
 
     pub(super) async fn start_for_generation(
@@ -1430,7 +1430,7 @@ impl CameraSession {
         ended_interruption: Option<InterruptionReason>,
     ) -> Result<(), CameraError> {
         if let Err(error) = preflight_access(&backend).await {
-            return self.fail_start_if_current(my_gen, error);
+            return self.fail_start_if_current(my_gen, error).await;
         }
         if !self.is_current_generation(my_gen) {
             return Err(superseded_error());
@@ -1443,26 +1443,28 @@ impl CameraSession {
 
         let resolved = match select_camera_format(&devices, &config) {
             Ok(resolved) => resolved,
-            Err(error) => return self.fail_start_if_current(my_gen, error),
+            Err(error) => return self.fail_start_if_current(my_gen, error).await,
         };
 
         let requested_stab = requested_stabilization(&resolved.device, &config);
         if config.pause_in_background && is_backgrounded() {
-            return self.suspend_into_background(
-                my_gen,
-                &backend,
-                BackgroundSuspensionTarget {
-                    resolved,
-                    resume_state: target_state,
-                    requested_stab,
-                    next_config: None,
-                },
-            );
+            return self
+                .suspend_into_background(
+                    my_gen,
+                    &backend,
+                    BackgroundSuspensionTarget {
+                        resolved,
+                        resume_state: target_state,
+                        requested_stab,
+                        next_config: None,
+                    },
+                )
+                .await;
         }
 
         let attempt = match self.acquire_attempt(my_gen, &backend, &resolved.device.id) {
             Ok(attempt) => attempt,
-            Err(error) => return self.fail_start_if_current(my_gen, error),
+            Err(error) => return self.fail_start_if_current(my_gen, error).await,
         };
         let identity = attempt.identity();
         let mut attempt = Some(attempt);
@@ -1474,7 +1476,10 @@ impl CameraSession {
             drop(attempt);
             return Err(superseded_error());
         };
-        previous_released.release_sync();
+        previous_released.release_async().await;
+        if !self.is_current_generation(my_gen) {
+            return Err(superseded_error());
+        }
 
         let opened = self
             .open_capture_for_generation(
@@ -1487,17 +1492,19 @@ impl CameraSession {
             .await?;
 
         if config.pause_in_background && is_backgrounded() {
-            drop(opened);
-            return self.suspend_into_background(
-                my_gen,
-                &backend,
-                BackgroundSuspensionTarget {
-                    resolved,
-                    resume_state: target_state,
-                    requested_stab,
-                    next_config: None,
-                },
-            );
+            opened.staged.release_async().await;
+            return self
+                .suspend_into_background(
+                    my_gen,
+                    &backend,
+                    BackgroundSuspensionTarget {
+                        resolved,
+                        resume_state: target_state,
+                        requested_stab,
+                        next_config: None,
+                    },
+                )
+                .await;
         }
 
         let commit_result = self.inner.lock_data().commit_capture_transition(
@@ -1510,7 +1517,7 @@ impl CameraSession {
         let commit = match commit_result {
             Ok(commit) => commit,
             Err(rejected) => {
-                drop(rejected);
+                rejected.release_async().await;
                 return Err(superseded_error());
             }
         };
@@ -1561,17 +1568,19 @@ impl CameraSession {
 
         let requested_stab = requested_stabilization(&resolved.device, &next_config);
         if next_config.pause_in_background && is_backgrounded() {
-            return self.finish_replacement_in_background(
-                my_gen,
-                &backend,
-                BackgroundSuspensionTarget {
-                    resolved,
-                    resume_state: initial_target,
-                    requested_stab,
-                    next_config: Some(next_config),
-                },
-                &mut switch_guard,
-            );
+            return self
+                .finish_replacement_in_background(
+                    my_gen,
+                    &backend,
+                    BackgroundSuspensionTarget {
+                        resolved,
+                        resume_state: initial_target,
+                        requested_stab,
+                        next_config: Some(next_config),
+                    },
+                    &mut switch_guard,
+                )
+                .await;
         }
 
         let opened = self
@@ -1585,18 +1594,20 @@ impl CameraSession {
             .await?;
 
         if next_config.pause_in_background && is_backgrounded() {
-            drop(opened);
-            return self.finish_replacement_in_background(
-                my_gen,
-                &backend,
-                BackgroundSuspensionTarget {
-                    resolved,
-                    resume_state: initial_target,
-                    requested_stab,
-                    next_config: Some(next_config),
-                },
-                &mut switch_guard,
-            );
+            opened.staged.release_async().await;
+            return self
+                .finish_replacement_in_background(
+                    my_gen,
+                    &backend,
+                    BackgroundSuspensionTarget {
+                        resolved,
+                        resume_state: initial_target,
+                        requested_stab,
+                        next_config: Some(next_config),
+                    },
+                    &mut switch_guard,
+                )
+                .await;
         }
 
         let mut pending = Some(PendingReplacement {
@@ -1623,9 +1634,12 @@ impl CameraSession {
                         .handle()
                         .clone();
                     if let Err(error) = handle.set_paused(desired_paused).await {
-                        drop(pending);
+                        if let Some(pending) = pending.take() {
+                            pending.opened.staged.release_async().await;
+                        }
                         return self
                             .fail_start_if_current(my_gen, error)
+                            .await
                             .map(|()| ReplaceCaptureOutcome::Applied);
                     }
                     pending
@@ -1635,7 +1649,9 @@ impl CameraSession {
                         .paused = desired_paused;
                 }
                 Err(error) => {
-                    drop(pending);
+                    if let Some(pending) = pending.take() {
+                        pending.opened.staged.release_async().await;
+                    }
                     return Err(error);
                 }
             }
@@ -1646,7 +1662,7 @@ impl CameraSession {
         Ok(ReplaceCaptureOutcome::Applied)
     }
 
-    fn finish_replacement_in_background(
+    async fn finish_replacement_in_background(
         &self,
         my_gen: u64,
         backend: &Arc<dyn CameraBackend>,
@@ -1654,12 +1670,12 @@ impl CameraSession {
         switch_guard: &mut PendingSwitchGuard<'_>,
     ) -> Result<ReplaceCaptureOutcome, CameraError> {
         self.ensure_lifecycle_watcher();
-        let result = self.suspend_into_background(my_gen, backend, target);
+        let result = self.suspend_into_background(my_gen, backend, target).await;
         switch_guard.disarm();
         result.map(|()| ReplaceCaptureOutcome::Applied)
     }
 
-    fn suspend_into_background(
+    async fn suspend_into_background(
         &self,
         my_gen: u64,
         backend: &Arc<dyn CameraBackend>,
@@ -1679,7 +1695,7 @@ impl CameraSession {
                 return Err(superseded_error());
             }
         };
-        commit.finish();
+        commit.finish().await;
         Ok(())
     }
 
@@ -1721,34 +1737,43 @@ impl CameraSession {
             Err(error) => {
                 return self
                     .fail_start_if_current(my_gen, error)
+                    .await
                     .map(|()| unreachable!());
             }
         };
 
         if !self.is_current_generation(my_gen) {
+            capture.release_async().await;
             return Err(superseded_error());
         }
 
         let desired_controls = {
             let data = self.inner.lock_data();
-            if !data.lifecycle.is_current(my_gen) {
-                return Err(superseded_error());
+            if data.lifecycle.is_current(my_gen) {
+                Some(data.controls.snapshot())
+            } else {
+                None
             }
-            data.controls.snapshot()
+        };
+        let Some(desired_controls) = desired_controls else {
+            capture.release_async().await;
+            return Err(superseded_error());
         };
 
         let applied_controls =
             match restore_to_capture(capture.handle(), &resolved.device, desired_controls).await {
                 Ok(controls) => controls,
                 Err(error) => {
-                    drop(capture);
+                    capture.release_async().await;
                     return self
                         .fail_start_if_current(my_gen, error)
+                        .await
                         .map(|()| unreachable!());
                 }
             };
 
         if !self.is_current_generation(my_gen) {
+            capture.release_async().await;
             return Err(superseded_error());
         }
 
@@ -2096,18 +2121,22 @@ mod tests {
         }
         assert!(stopped_unlocked.load(Ordering::Acquire));
 
-        let err = session
-            .suspend_into_background(
-                stale_gen,
-                &backend,
-                BackgroundSuspensionTarget {
-                    resolved,
-                    resume_state: CameraSessionState::Running,
-                    requested_stab: StabilizationMode::Off,
-                    next_config: None,
-                },
-            )
-            .unwrap_err();
+        let mut suspend = std::pin::pin!(session.suspend_into_background(
+            stale_gen,
+            &backend,
+            BackgroundSuspensionTarget {
+                resolved,
+                resume_state: CameraSessionState::Running,
+                requested_stab: StabilizationMode::Off,
+                next_config: None,
+            },
+        ));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let err = match suspend.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Err(err)) => err,
+            other => panic!("expected rejected background suspension, got {other:?}"),
+        };
         assert_eq!(err.code(), EIO);
         assert!(watch_cancelled_unlocked.load(Ordering::Acquire));
     }
