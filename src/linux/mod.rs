@@ -3,6 +3,7 @@ mod preview;
 pub(crate) mod preview_registry;
 pub(crate) mod provider;
 pub(crate) mod v4l2;
+mod worker;
 
 #[cfg(target_os = "linux")]
 use std::sync::Arc;

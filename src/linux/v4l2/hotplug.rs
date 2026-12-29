@@ -46,6 +46,7 @@ impl HotplugWatcher {
         let thread = thread::Builder::new()
             .name("nsh-camera-kit-v4l2-hotplug".to_owned())
             .spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&on_change));
                 watch_loop(inotify_fd, &wakeup_thread, &stop_thread, &on_change);
             })?;
 

@@ -39,6 +39,12 @@ enum StreamCommand {
     SetPreferredPixelFormat(Option<PixelFormatKind>),
 }
 
+#[derive(Default)]
+struct CommandQueue {
+    closed: bool,
+    pending: Vec<StreamCommand>,
+}
+
 struct ActivePipeline {
     mode: SelectedV4l2Mode,
     frame_layout: V4l2FrameLayout,
@@ -180,7 +186,7 @@ pub(crate) struct V4l2Stream {
     controls: V4l2ControlCaps,
     stop: Arc<AtomicBool>,
     wakeup: Arc<WakeupPipe>,
-    commands: Arc<Mutex<Vec<StreamCommand>>>,
+    commands: Arc<Mutex<CommandQueue>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -216,7 +222,7 @@ impl V4l2Stream {
             WakeupPipe::new().map_err(|err| io_error_to_camera(err, "create V4L2 wakeup pipe"))?,
         );
         let stop = Arc::new(AtomicBool::new(false));
-        let commands = Arc::new(Mutex::new(Vec::new()));
+        let commands = Arc::new(Mutex::new(CommandQueue::default()));
 
         let thread_fd = fd.clone();
         let thread_stop = stop.clone();
@@ -264,6 +270,12 @@ impl V4l2Stream {
     }
 
     fn set_ctrl(&self, id: u32, value: i32, action: &str) -> Result<i32, CameraError> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(CameraError::new(
+                CameraErrorKind::Io,
+                "V4L2 capture stream has stopped",
+            ));
+        }
         let mut ctrl = V4l2Control { id, value };
         ioctl_mut(self.fd.as_raw_fd(), VIDIOC_S_CTRL, &mut ctrl)
             .map_err(|err| io_error_to_camera(err, action))?;
@@ -284,27 +296,30 @@ impl Drop for V4l2Stream {
 
 impl LinuxCaptureStream for V4l2Stream {
     fn reconfigure(&self, format: CameraFormat, fps: f64) -> Result<(), CameraError> {
-        if self.stop.load(Ordering::Acquire) {
-            return Err(CameraError::new(
-                CameraErrorKind::Io,
-                "V4L2 capture stream has stopped",
-            ));
-        }
         let reply = Arc::new((Mutex::new(None), Condvar::new()));
-        self.commands
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(StreamCommand::Reconfigure {
+        {
+            let mut queue = self
+                .commands
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if queue.closed || self.stop.load(Ordering::Acquire) {
+                return Err(CameraError::new(
+                    CameraErrorKind::Io,
+                    "V4L2 capture stream has stopped",
+                ));
+            }
+            queue.pending.push(StreamCommand::Reconfigure {
                 format,
                 fps,
                 reply: reply.clone(),
             });
+        }
         self.wakeup.wake();
         let mut guard = reply
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while guard.is_none() && !self.stop.load(Ordering::Acquire) {
+        while guard.is_none() {
             guard = reply
                 .1
                 .wait(guard)
@@ -319,13 +334,17 @@ impl LinuxCaptureStream for V4l2Stream {
     }
 
     fn set_preferred_pixel_format(&self, preferred: Option<PixelFormatKind>) {
-        if self.stop.load(Ordering::Acquire) {
+        let mut queue = self
+            .commands
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if queue.closed || self.stop.load(Ordering::Acquire) {
             return;
         }
-        self.commands
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        queue
+            .pending
             .push(StreamCommand::SetPreferredPixelFormat(preferred));
+        drop(queue);
         self.wakeup.wake();
     }
 
@@ -442,7 +461,7 @@ struct CaptureLoopArgs {
     pipeline: ActivePipeline,
     stop: Arc<AtomicBool>,
     wakeup: Arc<WakeupPipe>,
-    commands: Arc<Mutex<Vec<StreamCommand>>>,
+    commands: Arc<Mutex<CommandQueue>>,
     callbacks: LinuxStreamCallbacks,
     on_unplugged: Arc<dyn Fn() + Send + Sync>,
 }
@@ -460,30 +479,51 @@ impl CaptureLoopArgs {
         }
     }
 
-    fn report_failure(&self, error: io::Error) {
+    fn failure_error(&self, error: io::Error) -> CameraError {
         let raw = error.raw_os_error().unwrap_or(libc::EIO);
         let kind = if !self.dev_path.exists() {
             CameraErrorKind::DeviceNotFound
         } else {
             map_v4l2_errno(raw)
         };
-        let camera_error = CameraError::new(
+        CameraError::new(
             kind,
             format!(
                 "V4L2 capture stream error on {}: {error}",
                 self.dev_path.display()
             ),
-        );
+        )
+    }
+
+    fn report_failure(&self, camera_error: CameraError) {
+        let unplugged = camera_error.kind() == CameraErrorKind::DeviceNotFound;
         (self.callbacks.on_error)(camera_error);
-        if kind == CameraErrorKind::DeviceNotFound {
+        if unplugged {
             (self.on_unplugged)();
         }
     }
 }
 
+struct CaptureLoopShutdown {
+    stop: Arc<AtomicBool>,
+    commands: Arc<Mutex<CommandQueue>>,
+}
+
+impl Drop for CaptureLoopShutdown {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        close_and_drain_pending_commands(&self.commands, stopped_stream_error());
+    }
+}
+
 fn capture_loop(mut args: CaptureLoopArgs) {
+    let _shutdown = CaptureLoopShutdown {
+        stop: args.stop.clone(),
+        commands: args.commands.clone(),
+    };
     let mut mjpeg_scratch = Vec::new();
     let fd = args.fd.as_raw_fd();
+    let mut failure: Option<io::Error> = None;
 
     while !args.stop.load(Ordering::Acquire) {
         if !process_commands(&mut args, fd) {
@@ -508,7 +548,7 @@ fn capture_loop(mut args: CaptureLoopArgs) {
             if err.raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            args.report_failure(err);
+            failure = Some(err);
             break;
         }
         if (fds[1].revents & libc::POLLIN) != 0 {
@@ -521,13 +561,12 @@ fn capture_loop(mut args: CaptureLoopArgs) {
             }
         }
         if (fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-            let err = args.probe_poll_error(fd);
-            args.report_failure(err);
+            failure = Some(args.probe_poll_error(fd));
             break;
         }
         if rc == 0 || (fds[0].revents & libc::POLLIN) == 0 {
             if !args.dev_path.exists() {
-                args.report_failure(io::Error::from_raw_os_error(libc::ENODEV));
+                failure = Some(io::Error::from_raw_os_error(libc::ENODEV));
                 break;
             }
             continue;
@@ -551,13 +590,13 @@ fn capture_loop(mut args: CaptureLoopArgs) {
                     );
                 }
                 if let Err(err) = ioctl_mut(fd, VIDIOC_QBUF, &mut buf) {
-                    args.report_failure(err);
+                    failure = Some(err);
                     break;
                 }
             }
             Err(err) if err.raw_os_error() == Some(libc::EAGAIN) => {}
             Err(err) => {
-                args.report_failure(err);
+                failure = Some(err);
                 break;
             }
         }
@@ -565,7 +604,13 @@ fn capture_loop(mut args: CaptureLoopArgs) {
 
     args.pipeline.teardown(fd);
     args.stop.store(true, Ordering::Release);
-    drain_pending_commands_as_stopped(&args.commands);
+    if let Some(err) = failure {
+        let camera_error = args.failure_error(err);
+        args.report_failure(camera_error.clone());
+        close_and_drain_pending_commands(&args.commands, camera_error);
+    } else {
+        close_and_drain_pending_commands(&args.commands, stopped_stream_error());
+    }
 }
 
 fn process_commands(args: &mut CaptureLoopArgs, fd: RawFd) -> bool {
@@ -574,7 +619,7 @@ fn process_commands(args: &mut CaptureLoopArgs, fd: RawFd) -> bool {
             .commands
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *guard)
+        std::mem::take(&mut guard.pending)
     };
     for command in pending {
         match command {
@@ -647,12 +692,17 @@ fn apply_reconfigure(
     }
 }
 
-fn drain_pending_commands_as_stopped(commands: &Mutex<Vec<StreamCommand>>) {
+fn stopped_stream_error() -> CameraError {
+    CameraError::new(CameraErrorKind::Io, "V4L2 capture stream stopped")
+}
+
+fn close_and_drain_pending_commands(commands: &Mutex<CommandQueue>, reason: CameraError) {
     let pending: Vec<StreamCommand> = {
         let mut guard = commands
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *guard)
+        guard.closed = true;
+        std::mem::take(&mut guard.pending)
     };
     for command in pending {
         if let StreamCommand::Reconfigure { reply, .. } = command {
@@ -660,10 +710,7 @@ fn drain_pending_commands_as_stopped(commands: &Mutex<Vec<StreamCommand>>) {
                 .0
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *slot = Some(Err(CameraError::new(
-                CameraErrorKind::Io,
-                "V4L2 capture stream stopped",
-            )));
+            *slot = Some(Err(reason.clone()));
             reply.1.notify_all();
         }
     }
@@ -711,4 +758,42 @@ fn timeval_to_duration(tv: libc::timeval) -> Duration {
         return Duration::ZERO;
     }
     Duration::new(tv.tv_sec as u64, (tv.tv_usec as u32).saturating_mul(1_000))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_command_queue_settles_waiting_reconfigure_replies() {
+        let commands = Arc::new(Mutex::new(CommandQueue::default()));
+        let reply: ReconfigureReply = Arc::new((Mutex::new(None), Condvar::new()));
+        {
+            let mut queue = commands.lock().unwrap();
+            queue.pending.push(StreamCommand::Reconfigure {
+                format: CameraFormat::new(640, 480, 15.0, 30.0),
+                fps: 30.0,
+                reply: reply.clone(),
+            });
+        }
+
+        let waiter = thread::spawn({
+            let reply = reply.clone();
+            move || {
+                let mut guard = reply.0.lock().unwrap();
+                while guard.is_none() {
+                    guard = reply.1.wait(guard).unwrap();
+                }
+                guard.take().unwrap()
+            }
+        });
+
+        close_and_drain_pending_commands(
+            &commands,
+            CameraError::new(CameraErrorKind::DeviceNotFound, "unplugged"),
+        );
+        let result = waiter.join().unwrap();
+        assert_eq!(result.unwrap_err().kind(), CameraErrorKind::DeviceNotFound);
+        assert!(commands.lock().unwrap().closed);
+    }
 }

@@ -910,7 +910,7 @@ impl CameraSession {
     ) {
         let target_paused = target == CameraSessionState::Paused;
         if let Err(error) = capture.set_paused(target_paused).await {
-            let _ = self.fail_start_if_current(my_gen, error);
+            let _ = self.fail_start_if_current(my_gen, error).await;
             return;
         }
         let events = {
