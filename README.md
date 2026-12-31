@@ -14,7 +14,7 @@ Add `nsh-camera-kit` to your NSH app's `nsh.json`:
 ```json
 {
   "dependencies": {
-    "nsh-camera-kit": "^0.1.0"
+    "nsh-camera-kit": "^0.2.0"
   }
 }
 ```
@@ -23,7 +23,7 @@ Or add the crate directly in `Cargo.toml` for Rust Frame Consumers and custom NS
 
 ```toml
 [dependencies]
-nsh-camera-kit = "0.1"
+nsh-camera-kit = "0.2"
 ```
 
 ## Quickstart
