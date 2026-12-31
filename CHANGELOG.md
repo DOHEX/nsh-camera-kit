@@ -7,6 +7,11 @@ change of the minor version (`0.1` → `0.2`) may break, a patch release does no
 
 ## [Unreleased]
 
+### Changed
+
+- Needs NSH 0.12: `nsh-core` and the `nsh-platform-*` crates 0.12. An app
+  on NSH 0.11 stays on nsh-camera-kit 0.1.
+
 ### Fixed
 
 - Opening capture hardware directly in the paused state when resuming a `Paused` `CameraSession`

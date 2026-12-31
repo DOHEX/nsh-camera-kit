@@ -243,7 +243,7 @@ session.close().await;
 
 ## Validating the Examples Without Hardware
 
-Both quickstart examples are validated against the repository's pinned toolchain (`rust-toolchain.toml`: Rust `1.100.1`, NSH `0.11`) without opening a physical camera:
+Both quickstart examples are validated against the repository's pinned toolchain (`rust-toolchain.toml`: Rust `1.100.1`, NSH `0.12`) without opening a physical camera:
 
 ```bash
 # 1. Validate the Rust Frame Consumer example (builds & runs against FakeCamera)

@@ -19,17 +19,17 @@ include = [
 ]
 
 [dependencies]
-nsh-core = "0.11"
+nsh-core = "0.12"
 
 [target.'cfg(target_os = "android")'.dependencies]
-nsh-platform-android = { version = "0.11", default-features = false }
+nsh-platform-android = { version = "0.12", default-features = false }
 libc = "0.2"
 ndk-context = "0.1"
 ndk-sys = { version = "0.6", features = ["media", "nativewindow"] }
 log = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.11", default-features = false }
+nsh-platform-linux = { version = "0.12", default-features = false }
 libc = "0.2"
 log = "0.4"
 zune-jpeg = "0.5"
@@ -94,7 +94,7 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "0.11", default-features = false }
+nsh-platform-macos = { version = "0.12", default-features = false }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSResponder",
     "NSView",
@@ -103,7 +103,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
-nsh-platform-ios = { version = "0.11", default-features = false }
+nsh-platform-ios = { version = "0.12", default-features = false }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSProcessInfo",
     "NSSet",
@@ -126,7 +126,7 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
 
 [target.'cfg(target_os = "windows")'.dependencies]
 log = "0.4"
-nsh-platform-windows = { version = "0.11", default-features = false }
+nsh-platform-windows = { version = "0.12", default-features = false }
 windows = { version = "0.62", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
@@ -143,9 +143,9 @@ windows-core = "0.62"
 windows-numerics = "0.3"
 
 [dev-dependencies]
-nsh-core = { version = "0.11", features = ["declarations"] }
-nsh-engine = { version = "0.11", default-features = false }
-nsh-testing = { version = "0.11", default-features = false }
+nsh-core = { version = "0.12", features = ["declarations"] }
+nsh-engine = { version = "0.12", default-features = false }
+nsh-testing = { version = "0.12", default-features = false }
 proptest = "1.12"
 
 [[bench]]
