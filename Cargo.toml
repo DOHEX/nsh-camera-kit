@@ -1,7 +1,7 @@
 [package]
 name = "nsh-camera-kit"
 description = "The in-app camera for Native Shell (NSH) apps, as an nshm: its preview in the layout, its frames lent to Rust, and its controls."
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/DOHEX/nsh-camera-kit"
