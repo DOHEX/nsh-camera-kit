@@ -290,8 +290,8 @@ fn closing_event_receiver_wakes_multiple_waiters_and_keeps_peer_receiving_fifo()
     let waker_b = Arc::new(FlagWaker(AtomicBool::new(false)));
     let async_waker_a = Waker::from(waker_a.clone());
     let async_waker_b = Waker::from(waker_b.clone());
-    let mut next_a = Box::pin(target.next());
-    let mut next_b = Box::pin(target.next());
+    let mut next_a = std::pin::pin!(target.next());
+    let mut next_b = std::pin::pin!(target.next());
     assert!(matches!(
         next_a
             .as_mut()

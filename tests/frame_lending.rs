@@ -313,7 +313,7 @@ fn a_preference_registered_while_capture_is_opening_reaches_the_new_capture() {
     fake.set_defer_starts(true);
     let _guard = fake.enter();
     let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
-    let mut start = Box::pin(session.start());
+    let mut start = std::pin::pin!(session.start());
     let mut cx = Context::from_waker(Waker::noop());
     assert!(start.as_mut().poll(&mut cx).is_pending());
 
@@ -338,7 +338,7 @@ fn pausing_stops_lending_before_the_backend_confirms_and_a_failed_pause_lends_ag
     block_on_ready(session.start()).unwrap();
     fake.set_defer_pause_changes(true);
 
-    let mut failing_pause = Box::pin(session.pause());
+    let mut failing_pause = std::pin::pin!(session.pause());
     assert!(failing_pause.as_mut().poll(&mut cx).is_pending());
     assert_eq!(fake.pending_pause_change_count(), 1);
     assert_eq!(session.state(), CameraSessionState::Running);
@@ -353,7 +353,7 @@ fn pausing_stops_lending_before_the_backend_confirms_and_a_failed_pause_lends_ag
     assert_eq!(session.state(), CameraSessionState::Running);
     assert_eq!(push(2), 1);
 
-    let mut pause = Box::pin(session.pause());
+    let mut pause = std::pin::pin!(session.pause());
     assert!(pause.as_mut().poll(&mut cx).is_pending());
     assert_eq!(push(3), 0);
     assert!(fake.complete_next_pause_change(Ok(())));
@@ -362,7 +362,7 @@ fn pausing_stops_lending_before_the_backend_confirms_and_a_failed_pause_lends_ag
     assert!(fake.active_captures()[0].paused);
     assert_eq!(push(4), 0);
 
-    let mut resume = Box::pin(session.resume());
+    let mut resume = std::pin::pin!(session.resume());
     assert!(resume.as_mut().poll(&mut cx).is_pending());
     assert_eq!(push(5), 0);
     assert!(fake.complete_next_pause_change(Ok(())));
@@ -370,7 +370,7 @@ fn pausing_stops_lending_before_the_backend_confirms_and_a_failed_pause_lends_ag
     assert!(!fake.active_captures()[0].paused);
     assert_eq!(push(6), 1);
 
-    let mut superseded_pause = Box::pin(session.pause());
+    let mut superseded_pause = std::pin::pin!(session.pause());
     assert!(superseded_pause.as_mut().poll(&mut cx).is_pending());
     assert_eq!(push(7), 0);
     fake.set_defer_pause_changes(false);

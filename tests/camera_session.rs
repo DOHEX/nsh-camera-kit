@@ -287,7 +287,7 @@ fn monotonic_generation_counters_discard_stale_start_after_stop_and_switch() {
     let _guard = fake.enter();
 
     let session = CameraSession::new(CameraSessionConfig::new().with_device_id("fake-back"));
-    let mut start_fut = Box::pin(session.start());
+    let mut start_fut = std::pin::pin!(session.start());
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
 
@@ -307,7 +307,7 @@ fn monotonic_generation_counters_discard_stale_start_after_stop_and_switch() {
     assert_eq!(session.state(), CameraSessionState::Idle);
     assert!(fake.active_captures().is_empty());
 
-    let mut second_start = Box::pin(session.start());
+    let mut second_start = std::pin::pin!(session.start());
     assert!(matches!(second_start.as_mut().poll(&mut cx), Poll::Pending));
     assert_eq!(session.state(), CameraSessionState::Starting);
 
@@ -684,7 +684,7 @@ fn unplugging_device_during_in_flight_start_surfaces_enoent_and_drops_handle() {
     let error_sink = errors.clone();
     let _sub = session.on_error(move |event| error_sink.borrow_mut().push(event));
 
-    let mut start_fut = Box::pin(session.start());
+    let mut start_fut = std::pin::pin!(session.start());
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
 
@@ -1577,11 +1577,11 @@ fn pause_overlapping_deferred_device_switch_settles_with_matching_warm_capture_a
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
 
-    let mut switch_fut = Box::pin(session.switch_device("fake-front"));
+    let mut switch_fut = std::pin::pin!(session.switch_device("fake-front"));
     assert!(matches!(switch_fut.as_mut().poll(&mut cx), Poll::Pending));
     assert_eq!(fake.pending_start_count(), 1);
 
-    let mut pause_fut = Box::pin(session.pause());
+    let mut pause_fut = std::pin::pin!(session.pause());
     let mut pause_result = match pause_fut.as_mut().poll(&mut cx) {
         Poll::Ready(result) => Some(result),
         Poll::Pending => None,
@@ -1656,11 +1656,11 @@ fn stop_and_close_during_deferred_device_switch_release_ownership_even_with_dela
     block_on_ready(session.start()).unwrap();
 
     fake.set_defer_starts(true);
-    let mut switch_fut = Box::pin(session.switch_device("fake-front"));
+    let mut switch_fut = std::pin::pin!(session.switch_device("fake-front"));
     assert!(matches!(switch_fut.as_mut().poll(&mut cx), Poll::Pending));
     assert_eq!(fake.pending_start_count(), 1);
 
-    let mut pause_fut = Box::pin(session.pause());
+    let mut pause_fut = std::pin::pin!(session.pause());
     let _ = pause_fut.as_mut().poll(&mut cx);
 
     block_on_ready(session.stop()).unwrap();
@@ -1688,7 +1688,7 @@ fn stop_and_close_during_deferred_device_switch_release_ownership_even_with_dela
 
     block_on_ready(session.start()).unwrap();
     fake.set_defer_starts(true);
-    let mut close_switch_fut = Box::pin(session.switch_device("fake-front"));
+    let mut close_switch_fut = std::pin::pin!(session.switch_device("fake-front"));
     assert!(matches!(
         close_switch_fut.as_mut().poll(&mut cx),
         Poll::Pending
@@ -1724,10 +1724,10 @@ fn failed_deferred_switch_during_pause_overlap_releases_ownership_and_stays_reco
     block_on_ready(session.start()).unwrap();
 
     fake.set_defer_starts(true);
-    let mut switch_fut = Box::pin(session.switch_device("fake-front"));
+    let mut switch_fut = std::pin::pin!(session.switch_device("fake-front"));
     assert!(matches!(switch_fut.as_mut().poll(&mut cx), Poll::Pending));
 
-    let mut pause_fut = Box::pin(session.pause());
+    let mut pause_fut = std::pin::pin!(session.pause());
     let _ = pause_fut.as_mut().poll(&mut cx);
 
     fake.set_start_error(Some(CameraError::new(
@@ -1956,13 +1956,13 @@ fn pause_then_resume_overlapping_deferred_switch_settles_running_with_live_captu
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
 
-    let mut switch_fut = Box::pin(session.switch_device("fake-front"));
+    let mut switch_fut = std::pin::pin!(session.switch_device("fake-front"));
     assert!(matches!(switch_fut.as_mut().poll(&mut cx), Poll::Pending));
 
-    let mut pause_fut = Box::pin(session.pause());
+    let mut pause_fut = std::pin::pin!(session.pause());
     assert!(matches!(pause_fut.as_mut().poll(&mut cx), Poll::Pending));
 
-    let mut resume_fut = Box::pin(session.resume());
+    let mut resume_fut = std::pin::pin!(session.resume());
     assert!(matches!(resume_fut.as_mut().poll(&mut cx), Poll::Pending));
     assert!(matches!(
         pause_fut.as_mut().poll(&mut cx),
@@ -2357,7 +2357,7 @@ fn dropped_pending_pause_reconciles_on_resume_and_resumes_frame_lending() {
     assert!(fake.active_captures()[0].paused);
     assert_eq!(fake.push_frame("fake-back", &frame), 0);
 
-    let mut resume_fut = Box::pin(session.resume());
+    let mut resume_fut = std::pin::pin!(session.resume());
     assert!(matches!(resume_fut.as_mut().poll(&mut cx), Poll::Pending));
     assert_eq!(fake.pending_pause_change_count(), 1);
     assert_eq!(fake.push_frame("fake-back", &frame), 0);
@@ -2441,7 +2441,7 @@ fn same_device_format_reconfigure_during_completed_pause_preserves_format_and_re
     let mut cx = Context::from_waker(waker);
 
     fake.set_defer_pause_changes(true);
-    let mut pause_fut = Box::pin(session.pause());
+    let mut pause_fut = std::pin::pin!(session.pause());
     assert!(matches!(pause_fut.as_mut().poll(&mut cx), Poll::Pending));
     assert_eq!(fake.pending_pause_change_count(), 1);
     assert_eq!(fake.push_frame("fake-back", &frame), 0);
@@ -2520,11 +2520,11 @@ fn superseded_pause_and_resume_acknowledgements_cannot_undo_newer_transitions() 
     let mut cx = Context::from_waker(waker);
 
     fake.set_defer_pause_changes(true);
-    let mut pause_fut = Box::pin(session.pause());
+    let mut pause_fut = std::pin::pin!(session.pause());
     assert!(matches!(pause_fut.as_mut().poll(&mut cx), Poll::Pending));
     assert_eq!(fake.push_frame("fake-back", &frame), 0);
 
-    let mut resume_fut = Box::pin(session.resume());
+    let mut resume_fut = std::pin::pin!(session.resume());
     assert!(matches!(resume_fut.as_mut().poll(&mut cx), Poll::Pending));
     assert!(matches!(
         pause_fut.as_mut().poll(&mut cx),
@@ -2546,7 +2546,7 @@ fn superseded_pause_and_resume_acknowledgements_cannot_undo_newer_transitions() 
     assert_eq!(fake.push_frame("fake-back", &frame), 1);
     assert_eq!(delivered.load(Ordering::Relaxed), 1);
 
-    let mut paused_again = Box::pin(session.pause());
+    let mut paused_again = std::pin::pin!(session.pause());
     assert!(matches!(paused_again.as_mut().poll(&mut cx), Poll::Pending));
     assert!(fake.complete_next_pause_change(Ok(())));
     assert!(matches!(
@@ -2556,12 +2556,12 @@ fn superseded_pause_and_resume_acknowledgements_cannot_undo_newer_transitions() 
     assert_eq!(session.state(), CameraSessionState::Paused);
     assert!(fake.active_captures()[0].paused);
 
-    let mut superseded_resume = Box::pin(session.resume());
+    let mut superseded_resume = std::pin::pin!(session.resume());
     assert!(matches!(
         superseded_resume.as_mut().poll(&mut cx),
         Poll::Pending
     ));
-    let mut overriding_pause = Box::pin(session.pause());
+    let mut overriding_pause = std::pin::pin!(session.pause());
     assert!(matches!(
         overriding_pause.as_mut().poll(&mut cx),
         Poll::Pending
@@ -2593,7 +2593,7 @@ fn superseded_pause_and_resume_acknowledgements_cannot_undo_newer_transitions() 
     assert_eq!(session.state(), CameraSessionState::Running);
     fake.set_defer_pause_changes(true);
 
-    let mut second_pause = Box::pin(session.pause());
+    let mut second_pause = std::pin::pin!(session.pause());
     assert!(matches!(second_pause.as_mut().poll(&mut cx), Poll::Pending));
     block_on_ready(session.stop()).unwrap();
     assert!(matches!(
@@ -2607,7 +2607,7 @@ fn superseded_pause_and_resume_acknowledgements_cannot_undo_newer_transitions() 
     fake.set_defer_pause_changes(false);
     block_on_ready(session.start()).unwrap();
     fake.set_defer_pause_changes(true);
-    let mut pause_before_close = Box::pin(session.pause());
+    let mut pause_before_close = std::pin::pin!(session.pause());
     assert!(matches!(
         pause_before_close.as_mut().poll(&mut cx),
         Poll::Pending
@@ -2660,7 +2660,7 @@ fn interruption_during_deferred_pause_or_resume_reconciles_to_committed_state() 
     block_on_ready(session.start()).unwrap();
     fake.set_defer_pause_changes(true);
 
-    let mut pause_fut = Box::pin(session.pause());
+    let mut pause_fut = std::pin::pin!(session.pause());
     assert!(matches!(pause_fut.as_mut().poll(&mut cx), Poll::Pending));
     fake.inject_interruption(InterruptionReason::System);
     assert_eq!(session.state(), CameraSessionState::Interrupted);
@@ -2683,7 +2683,7 @@ fn interruption_during_deferred_pause_or_resume_reconciles_to_committed_state() 
     assert!(fake.active_captures()[0].paused);
 
     fake.set_defer_pause_changes(true);
-    let mut resume_fut = Box::pin(session.resume());
+    let mut resume_fut = std::pin::pin!(session.resume());
     assert!(matches!(resume_fut.as_mut().poll(&mut cx), Poll::Pending));
     fake.inject_interruption(InterruptionReason::System);
     assert_eq!(session.state(), CameraSessionState::Interrupted);
@@ -2733,7 +2733,7 @@ fn switch_device_during_deferred_pause_supersedes_pause_and_opens_running() {
 
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
-    let mut pause_fut = Box::pin(session.pause());
+    let mut pause_fut = std::pin::pin!(session.pause());
     assert!(matches!(pause_fut.as_mut().poll(&mut cx), Poll::Pending));
 
     fake.set_defer_pause_changes(false);
@@ -3721,7 +3721,7 @@ fn deferred_starts_with_cancellation_stop_close_supersession_and_retry() {
     let mut cx = Context::from_waker(waker);
 
     fake.set_defer_starts(true);
-    let mut start_for_stop = Box::pin(session.start());
+    let mut start_for_stop = std::pin::pin!(session.start());
     assert!(matches!(
         start_for_stop.as_mut().poll(&mut cx),
         Poll::Pending
@@ -3747,7 +3747,7 @@ fn deferred_starts_with_cancellation_stop_close_supersession_and_retry() {
     assert!(fake.active_captures().is_empty());
     fake.set_start_error(None);
 
-    let mut failed_deferred = Box::pin(session.start());
+    let mut failed_deferred = std::pin::pin!(session.start());
     assert!(matches!(
         failed_deferred.as_mut().poll(&mut cx),
         Poll::Pending
@@ -3768,7 +3768,7 @@ fn deferred_starts_with_cancellation_stop_close_supersession_and_retry() {
     assert_eq!(probe.errors.borrow().len(), 1);
     fake.set_start_error(None);
 
-    let mut first_overlap = Box::pin(session.start());
+    let mut first_overlap = std::pin::pin!(session.start());
     assert!(matches!(
         first_overlap.as_mut().poll(&mut cx),
         Poll::Pending
@@ -3791,7 +3791,7 @@ fn deferred_starts_with_cancellation_stop_close_supersession_and_retry() {
     assert_eq!(session.state(), CameraSessionState::Idle);
     assert!(fake.active_captures().is_empty());
 
-    let mut stale_before_win = Box::pin(session.start());
+    let mut stale_before_win = std::pin::pin!(session.start());
     assert!(matches!(
         stale_before_win.as_mut().poll(&mut cx),
         Poll::Pending
@@ -3814,7 +3814,7 @@ fn deferred_starts_with_cancellation_stop_close_supersession_and_retry() {
     block_on_ready(session.stop()).unwrap();
 
     fake.set_defer_starts(true);
-    let mut start_before_close = Box::pin(session.start());
+    let mut start_before_close = std::pin::pin!(session.start());
     assert!(matches!(
         start_before_close.as_mut().poll(&mut cx),
         Poll::Pending
@@ -3852,8 +3852,8 @@ fn deferred_pause_and_resume_with_coalescing_failure_cancellation_stop_close_and
     block_on_ready(session.start()).unwrap();
     fake.set_defer_pause_changes(true);
 
-    let mut pause_a = Box::pin(session.pause());
-    let mut pause_b = Box::pin(session.pause());
+    let mut pause_a = std::pin::pin!(session.pause());
+    let mut pause_b = std::pin::pin!(session.pause());
     assert!(matches!(pause_a.as_mut().poll(&mut cx), Poll::Pending));
     assert!(matches!(pause_b.as_mut().poll(&mut cx), Poll::Pending));
     assert_eq!(fake.pending_pause_change_count(), 1);
@@ -3872,7 +3872,7 @@ fn deferred_pause_and_resume_with_coalescing_failure_cancellation_stop_close_and
     assert!(fake.active_captures()[0].paused);
     assert_eq!(fake.push_frame("fake-back", &frame), 0);
 
-    let mut failed_resume = Box::pin(session.resume());
+    let mut failed_resume = std::pin::pin!(session.resume());
     assert!(matches!(
         failed_resume.as_mut().poll(&mut cx),
         Poll::Pending
@@ -3892,7 +3892,7 @@ fn deferred_pause_and_resume_with_coalescing_failure_cancellation_stop_close_and
     assert_eq!(probe.errors.borrow().len(), 1);
     assert_eq!(fake.push_frame("fake-back", &frame), 0);
 
-    let mut retry_resume = Box::pin(session.resume());
+    let mut retry_resume = std::pin::pin!(session.resume());
     assert!(matches!(retry_resume.as_mut().poll(&mut cx), Poll::Pending));
     assert!(fake.complete_next_pause_change(Ok(())));
     assert!(matches!(
@@ -3904,7 +3904,7 @@ fn deferred_pause_and_resume_with_coalescing_failure_cancellation_stop_close_and
     assert_eq!(fake.push_frame("fake-back", &frame), 1);
     assert_eq!(probe.delivered(), 1);
 
-    let mut failed_pause = Box::pin(session.pause());
+    let mut failed_pause = std::pin::pin!(session.pause());
     assert!(matches!(failed_pause.as_mut().poll(&mut cx), Poll::Pending));
     assert_eq!(fake.push_frame("fake-back", &frame), 0);
     assert!(
@@ -3922,7 +3922,7 @@ fn deferred_pause_and_resume_with_coalescing_failure_cancellation_stop_close_and
     assert_eq!(fake.push_frame("fake-back", &frame), 1);
     assert_eq!(probe.delivered(), 2);
 
-    let mut pause_ok = Box::pin(session.pause());
+    let mut pause_ok = std::pin::pin!(session.pause());
     assert!(matches!(pause_ok.as_mut().poll(&mut cx), Poll::Pending));
     assert!(fake.complete_next_pause_change(Ok(())));
     assert!(matches!(
@@ -3940,7 +3940,7 @@ fn deferred_pause_and_resume_with_coalescing_failure_cancellation_stop_close_and
     assert!(fake.complete_next_pause_change(Ok(())));
     assert!(!fake.active_captures()[0].paused);
 
-    let mut reconcile_pause = Box::pin(session.pause());
+    let mut reconcile_pause = std::pin::pin!(session.pause());
     assert!(matches!(
         reconcile_pause.as_mut().poll(&mut cx),
         Poll::Pending
@@ -3961,7 +3961,7 @@ fn deferred_pause_and_resume_with_coalescing_failure_cancellation_stop_close_and
     ));
     drop(cancelled_resume_for_resume);
     assert!(fake.complete_next_pause_change(Ok(())));
-    let mut finish_resume = Box::pin(session.resume());
+    let mut finish_resume = std::pin::pin!(session.resume());
     assert!(matches!(
         finish_resume.as_mut().poll(&mut cx),
         Poll::Ready(Ok(()))
@@ -4041,16 +4041,16 @@ fn overlapping_switches_preserve_agreed_pause_target_and_settle_every_waiter_onc
     let mut cx = Context::from_waker(waker);
 
     fake.set_defer_starts(true);
-    let mut first_switch = Box::pin(session.switch_device("fake-front"));
+    let mut first_switch = std::pin::pin!(session.switch_device("fake-front"));
     assert!(matches!(first_switch.as_mut().poll(&mut cx), Poll::Pending));
     assert_eq!(fake.pending_start_count(), 1);
 
-    let mut pause_a = Box::pin(session.pause());
-    let mut pause_b = Box::pin(session.pause());
+    let mut pause_a = std::pin::pin!(session.pause());
+    let mut pause_b = std::pin::pin!(session.pause());
     assert!(matches!(pause_a.as_mut().poll(&mut cx), Poll::Pending));
     assert!(matches!(pause_b.as_mut().poll(&mut cx), Poll::Pending));
 
-    let mut second_switch = Box::pin(
+    let mut second_switch = std::pin::pin!(
         session.configure(
             CameraSessionConfig::new()
                 .with_device_id("usb-cam")
@@ -4156,7 +4156,7 @@ fn cancelling_or_unplugging_deferred_switch_settles_waiting_pause_once_and_allow
         cancelled_switch.as_mut().poll(&mut cx),
         Poll::Pending
     ));
-    let mut pause_on_cancel = Box::pin(session.pause());
+    let mut pause_on_cancel = std::pin::pin!(session.pause());
     assert!(matches!(
         pause_on_cancel.as_mut().poll(&mut cx),
         Poll::Pending
@@ -4184,12 +4184,12 @@ fn cancelling_or_unplugging_deferred_switch_settles_waiting_pause_once_and_allow
     assert_eq!(session.state(), CameraSessionState::Running);
 
     fake.set_defer_starts(true);
-    let mut unplug_switch = Box::pin(session.switch_device("usb-cam"));
+    let mut unplug_switch = std::pin::pin!(session.switch_device("usb-cam"));
     assert!(matches!(
         unplug_switch.as_mut().poll(&mut cx),
         Poll::Pending
     ));
-    let mut pause_on_unplug = Box::pin(session.pause());
+    let mut pause_on_unplug = std::pin::pin!(session.pause());
     assert!(matches!(
         pause_on_unplug.as_mut().poll(&mut cx),
         Poll::Pending
@@ -4378,14 +4378,14 @@ fn overlapping_switches_discard_late_completion_in_both_orders_and_block_stale_f
 
     block_on_ready(session.pause()).unwrap();
     fake.set_defer_starts(true);
-    let mut paused_switch = Box::pin(session.switch_device("fake-front"));
+    let mut paused_switch = std::pin::pin!(session.switch_device("fake-front"));
     assert!(matches!(
         paused_switch.as_mut().poll(&mut cx),
         Poll::Pending
     ));
-    let mut resume_fut = Box::pin(session.resume());
+    let mut resume_fut = std::pin::pin!(session.resume());
     assert!(matches!(resume_fut.as_mut().poll(&mut cx), Poll::Pending));
-    let mut pause_again = Box::pin(session.pause());
+    let mut pause_again = std::pin::pin!(session.pause());
     assert!(matches!(pause_again.as_mut().poll(&mut cx), Poll::Pending));
     assert_eq!(
         match resume_fut.as_mut().poll(&mut cx) {
@@ -4509,12 +4509,12 @@ fn switch_and_configure_ebusy_and_enoent_errors_preserve_active_capture_and_allo
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
     fake.set_defer_starts(true);
-    let mut busy_backend_switch = Box::pin(session.switch_device("fake-front"));
+    let mut busy_backend_switch = std::pin::pin!(session.switch_device("fake-front"));
     assert!(matches!(
         busy_backend_switch.as_mut().poll(&mut cx),
         Poll::Pending
     ));
-    let mut waiting_pause = Box::pin(session.pause());
+    let mut waiting_pause = std::pin::pin!(session.pause());
     assert!(matches!(
         waiting_pause.as_mut().poll(&mut cx),
         Poll::Pending

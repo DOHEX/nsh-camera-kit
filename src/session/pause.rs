@@ -734,13 +734,13 @@ mod tests {
         *capture.session.lock().unwrap() = Some(session.clone());
 
         let mut cx = Context::from_waker(Waker::noop());
-        let mut start_fut = Box::pin(session.start());
+        let mut start_fut = std::pin::pin!(session.start());
         assert!(matches!(
             start_fut.as_mut().poll(&mut cx),
             Poll::Ready(Ok(()))
         ));
 
-        let mut pause_fut = Box::pin(session.pause());
+        let mut pause_fut = std::pin::pin!(session.pause());
         let pause_result = pause_fut.as_mut().poll(&mut cx);
         assert!(matches!(pause_result, Poll::Ready(Err(_))));
         assert!(
@@ -763,7 +763,7 @@ mod tests {
         assert_eq!(session.state(), CameraSessionState::Running);
         assert!(!paused.load(Ordering::Acquire));
 
-        let mut close_fut = Box::pin(session.close());
+        let mut close_fut = std::pin::pin!(session.close());
         assert!(matches!(close_fut.as_mut().poll(&mut cx), Poll::Ready(())));
     }
 }

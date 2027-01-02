@@ -859,7 +859,7 @@ mod tests {
 
         let waker_a = Arc::new(FlagWaker(AtomicBool::new(false)));
         let waker_b = Arc::new(FlagWaker(AtomicBool::new(false)));
-        let mut next_a = Box::pin(closed_receiver.next());
+        let mut next_a = std::pin::pin!(closed_receiver.next());
         let async_waker_a = Waker::from(waker_a.clone());
         let async_waker_b = Waker::from(waker_b.clone());
         assert!(matches!(
@@ -868,8 +868,8 @@ mod tests {
                 .poll(&mut Context::from_waker(&async_waker_a)),
             Poll::Ready(Some(_))
         ));
-        let mut next_a = Box::pin(closed_receiver.next());
-        let mut next_b = Box::pin(closed_receiver.next());
+        let mut next_a = std::pin::pin!(closed_receiver.next());
+        let mut next_b = std::pin::pin!(closed_receiver.next());
         assert!(matches!(
             next_a
                 .as_mut()
