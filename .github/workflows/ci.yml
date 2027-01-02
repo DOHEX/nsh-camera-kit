@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, closed]
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
   schedule:
     - cron: "0 2 * * 1"
@@ -13,59 +16,131 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: 0
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
+  changes:
+    name: Detect changes
+    if: github.event_name == 'pull_request' && github.event.action != 'closed' && !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      linux: ${{ steps.filter.outputs.linux }}
+      android: ${{ steps.filter.outputs.android }}
+      android_emulator: ${{ steps.filter.outputs.android_emulator }}
+      apple: ${{ steps.filter.outputs.apple }}
+      windows: ${{ steps.filter.outputs.windows }}
+      tsx: ${{ steps.filter.outputs.tsx }}
+      deny: ${{ steps.filter.outputs.deny }}
+    steps:
+      - name: Classify changed PR files
+        id: filter
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          files="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)')"
+          printf '%s\n' "$files"
+
+          match() {
+            if grep -E "$1" >/dev/null <<< "$files"; then
+              echo "true"
+            else
+              echo "false"
+            fi
+          }
+
+          infra='^(Cargo\.(toml|lock)$|build\.rs$|rust-toolchain\.toml$|mise\.toml$|\.github/workflows/ci\.yml$|\.github/actions/cargo/)'
+          shared="(${infra}|^src/[^/]+\.rs$|^src/session/)"
+
+          echo "linux=$(match "(${shared}|^src/|^tests/|^benches/|^examples/|^android/|^README\.md$|^CHANGELOG\.md$|^LICENSE$)")" >> "$GITHUB_OUTPUT"
+          echo "android=$(match "(${shared}|^src/android/|^android/|^examples/android-camera/)")" >> "$GITHUB_OUTPUT"
+          echo "android_emulator=$(match "(${infra}|^src/android/|^android/|^examples/android-camera/)")" >> "$GITHUB_OUTPUT"
+          echo "apple=$(match "(${shared}|^src/(apple|macos|ios)/|^tests/|^README\.md$)")" >> "$GITHUB_OUTPUT"
+          echo "windows=$(match "(${shared}|^src/windows/|^tests/|^README\.md$)")" >> "$GITHUB_OUTPUT"
+          echo "tsx=$(match "(${shared}|^src/linux/|^examples/camera-demo/)")" >> "$GITHUB_OUTPUT"
+          echo "deny=$(match '^(Cargo\.(toml|lock)$|examples/android-camera/ext/camera-probe/Cargo\.(toml|lock)$|deny\.toml$|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
+
   linux:
-    name: Linux
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    name: Linux & Web (wasm32)
+    needs: changes
+    if: >-
+      !cancelled() && (
+        github.event_name == 'push' ||
+        github.event_name == 'merge_group' ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.linux == 'true')
+      )
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install GTK4 development libraries
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y libgtk-4-dev
+      - name: Setup Cargo
+        id: cargo
+        uses: ./.github/actions/cargo
         with:
-          install_args: rust
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo fmt --check
-      - run: cargo fmt --manifest-path examples/android-camera/ext/camera-probe/Cargo.toml --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
-      - run: cargo test --locked
-      - run: cargo package --locked
-
-  wasm:
-    name: Web (wasm32)
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
-        with:
-          install_args: rust
-      - run: rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo clippy --target wasm32-unknown-unknown --locked -- -D warnings
+          cache: linux
+          components: rustfmt,clippy
+          targets: wasm32-unknown-unknown
+          lockfiles: |
+            Cargo.lock
+            .github/workflows/ci.yml
+      - name: Format check
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        run: |
+          cargo fmt --check
+          cargo fmt --manifest-path examples/android-camera/ext/camera-probe/Cargo.toml --check
+      - name: Clippy
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Clippy (wasm32)
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        run: cargo clippy --target wasm32-unknown-unknown --locked -- -D warnings
+      - name: Rustdoc
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+      - name: Test
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        run: cargo test --locked
+      - name: Package
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        run: cargo package --locked
 
   android:
     name: Android (NDK & AAR)
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    needs: changes
+    if: >-
+      !cancelled() && (
+        github.event_name == 'push' ||
+        github.event_name == 'merge_group' ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.android == 'true')
+      )
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
+      - name: Setup Cargo
+        uses: ./.github/actions/cargo
         with:
-          install_args: rust
-      - run: rustup target add aarch64-linux-android x86_64-linux-android
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+          cache: android
+          components: clippy
+          targets: aarch64-linux-android,x86_64-linux-android
+          lockfiles: |
+            Cargo.lock
+            examples/android-camera/ext/camera-probe/Cargo.lock
+            .github/workflows/ci.yml
       - name: Clippy and NDK link check for Android
         run: |
           ndk="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -84,65 +159,52 @@ jobs:
           android/check-link.sh x86_64-linux-android
       - run: android/build-aar.sh --check
 
-  changes:
-    name: Detect Android changes
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      pull-requests: read
-    outputs:
-      android: ${{ steps.filter.outputs.android }}
-    steps:
-      - name: Check PR files for Android-specific paths
-        id: filter
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          files="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)')"
-          printf '%s\n' "$files"
-          if grep -E '^(src/android/|android/|examples/android-camera/|build\.rs$|Cargo\.(toml|lock)$|mise\.toml$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)' >/dev/null <<< "$files"; then
-            echo "android=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "android=false" >> "$GITHUB_OUTPUT"
-          fi
-
   android-emulator:
     name: Android Emulator (API 34)
     needs: changes
     if: >-
       !cancelled() && (
         github.event_name == 'push' ||
+        github.event_name == 'merge_group' ||
         github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.android == 'true')
+        (github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.android_emulator == 'true')
       )
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install GTK4 development libraries
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
-      - run: rustup target add x86_64-linux-android
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         with:
-          cache-targets: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+          install_args: github:longbridge/nsh
+      - name: Setup Cargo
+        uses: ./.github/actions/cargo
         with:
-          path: |
-            examples/android-camera/target
-            examples/android-camera/.nsh
-            ~/.cache/nsh
-          key: android-emulator-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock', 'examples/android-camera/nsh.lock', 'examples/android-camera/ext/camera-probe/Cargo.lock') }}
-          restore-keys: android-emulator-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-
+          cache: android-emulator
+          targets: x86_64-linux-android
+          lockfiles: |
+            Cargo.lock
+            examples/android-camera/nsh.lock
+            examples/android-camera/ext/camera-probe/Cargo.lock
+            .github/workflows/ci.yml
+      - name: Cache NSH Android runtime
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/nsh
+          key: nsh-runtime-android-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml') }}
+      - name: Restore NSH Android runtime
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/nsh
+          key: nsh-runtime-android-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml') }}
       - name: Package the Android example app and inspect its merged manifest
         working-directory: examples/android-camera
         run: |
@@ -160,61 +222,118 @@ jobs:
 
   apple:
     name: Apple (macOS, iOS)
-    if: github.event_name != 'schedule'
-    runs-on: macos-latest
+    needs: changes
+    if: >-
+      !cancelled() && (
+        github.event_name == 'push' ||
+        github.event_name == 'merge_group' ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.apple == 'true')
+      )
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
+      - name: Setup Cargo
+        id: cargo
+        uses: ./.github/actions/cargo
         with:
-          install_args: rust
-      - run: rustup target add aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo clippy --all-targets --target aarch64-apple-darwin --locked -- -D warnings
-      - run: cargo test --target aarch64-apple-darwin --locked
-      - run: cargo clippy --target aarch64-apple-ios --locked -- -D warnings
-      - run: cargo clippy --target aarch64-apple-ios-sim --locked -- -D warnings
+          cache: apple
+          components: clippy
+          targets: aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
+          lockfiles: |
+            Cargo.lock
+            .github/workflows/ci.yml
+      - name: Clippy (macOS)
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        run: cargo clippy --all-targets --target aarch64-apple-darwin --locked -- -D warnings
+      - name: Test (macOS)
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        run: cargo test --target aarch64-apple-darwin --locked
+      - name: Clippy (iOS)
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        run: cargo clippy --target aarch64-apple-ios --locked -- -D warnings
+      - name: Clippy (iOS Simulator)
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        run: cargo clippy --target aarch64-apple-ios-sim --locked -- -D warnings
 
   windows:
     name: Windows
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: >-
+      !cancelled() && (
+        github.event_name == 'push' ||
+        github.event_name == 'merge_group' ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.windows == 'true')
+      )
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
+      - name: Setup Cargo
+        id: cargo
+        uses: ./.github/actions/cargo
         with:
-          install_args: rust
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+          cache: windows
+          components: clippy
+          lockfiles: |
+            Cargo.lock
+            .github/workflows/ci.yml
+      - name: Clippy
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        run: cargo test --locked
 
   tsx:
     name: TSX (camera-demo)
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    needs: changes
+    if: >-
+      !cancelled() && (
+        github.event_name == 'push' ||
+        github.event_name == 'merge_group' ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.tsx == 'true')
+      )
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: examples/camera-demo
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install GTK4 development libraries
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y libgtk-4-dev
+      - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         with:
-          cache-targets: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+          install_args: github:longbridge/nsh
+      - name: Setup Cargo
+        id: cargo
+        uses: ./.github/actions/cargo
         with:
-          path: |
-            examples/camera-demo/target
-            examples/camera-demo/.nsh
-            ~/.cache/nsh
-          key: tsx-demo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock', 'examples/camera-demo/nsh.lock') }}
-          restore-keys: tsx-demo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('mise.toml') }}-
-      - run: nsh check
+          cache: tsx
+          lockfiles: |
+            Cargo.lock
+            examples/camera-demo/nsh.lock
+            .github/workflows/ci.yml
+      - name: Cache NSH Linux runtime
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/nsh
+          key: nsh-runtime-linux-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml') }}
+      - name: Restore NSH Linux runtime
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/nsh
+          key: nsh-runtime-linux-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml') }}
+      - name: Typecheck TSX demo
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        working-directory: examples/camera-demo
+        run: nsh check
       - name: Build TSX demo app with zero warnings
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        working-directory: examples/camera-demo
         run: |
           output="$(nsh build 2>&1)"
           printf '%s\n' "$output"
@@ -222,11 +341,23 @@ jobs:
             echo "::error::nsh build emitted warnings"
             exit 1
           fi
-      - run: nsh test
+      - name: Test TSX demo
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
+        working-directory: examples/camera-demo
+        run: nsh test
 
   deny:
     name: Security & Licenses
-    runs-on: ubuntu-latest
+    needs: changes
+    if: >-
+      !cancelled() && (
+        github.event_name == 'schedule' ||
+        github.event_name == 'push' ||
+        github.event_name == 'merge_group' ||
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.deny == 'true')
+      )
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -239,3 +370,33 @@ jobs:
         with:
           manifest-path: examples/android-camera/ext/camera-probe/Cargo.toml
           arguments: --all-features --locked --config deny.toml
+
+  ci-summary:
+    name: CI Summary
+    needs: [changes, linux, android, android-emulator, apple, windows, tsx, deny]
+    if: >-
+      always() &&
+      github.event_name != 'schedule' &&
+      (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required jobs succeeded or were skipped
+        env:
+          NEEDS_JSON: ${{ toJson(needs) }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          bad = {
+              name: info["result"]
+              for name, info in needs.items()
+              if info["result"] not in ("success", "skipped")
+          }
+          for name, info in needs.items():
+              print(f"{name}: {info['result']}")
+          if bad:
+              print(f"::error::CI failed or cancelled jobs: {bad}")
+              sys.exit(1)
+          EOF

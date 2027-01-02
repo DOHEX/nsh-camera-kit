@@ -13,7 +13,7 @@ env:
 jobs:
   publish:
     name: Publish
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: github.repository_owner == 'DOHEX'
     timeout-minutes: 20
     permissions:
@@ -28,12 +28,12 @@ jobs:
           persist-credentials: false
       - &gtk4
         name: Install GTK4 development libraries
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       - &rust
-        uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
+        uses: ./.github/actions/cargo
         with:
-          install_args: rust
-      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5
+          huacnlee: "false"
+      - uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273 # v0.5.150
         with:
           command: release
         env:
@@ -41,7 +41,7 @@ jobs:
 
   release-pr:
     name: Release PR
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     if: github.repository_owner == 'DOHEX'
     timeout-minutes: 20
     permissions:
@@ -63,7 +63,7 @@ jobs:
           private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
-      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5
+      - uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273 # v0.5.150
         with:
           command: release-pr
         env:

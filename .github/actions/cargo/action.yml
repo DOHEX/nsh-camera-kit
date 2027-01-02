@@ -1,0 +1,119 @@
+name: Cargo
+description: >
+  Installs the Rust toolchain pinned in rust-toolchain.toml, optionally
+  overlays pinned huacnlee/cargo, and caches shared dependency builds
+  (~/.cargo/targets/shared-deps) with the registry index. Main saves fresh
+  caches without restore-keys; PRs only restore.
+
+inputs:
+  components:
+    description: Comma-separated rustup components to install.
+    required: false
+    default: ""
+  targets:
+    description: Comma-separated rustup target triples to install.
+    required: false
+    default: ""
+  huacnlee:
+    description: Install pinned huacnlee/cargo in place of rustup's cargo.
+    required: false
+    default: "true"
+  cache:
+    description: >
+      Unique cache slot name per job so jobs do not overwrite each other.
+      Leave empty to skip caching.
+    required: false
+    default: ""
+  lockfiles:
+    description: >
+      Newline-separated hashFiles pattern of lockfiles and workflow files that
+      define the job's dependency graph and build profile.
+    required: false
+    default: Cargo.lock
+
+outputs:
+  key:
+    description: Cache key used on main.
+    value: ${{ steps.key.outputs.key }}
+  saved:
+    description: '"true" when main hit an existing cache.'
+    value: ${{ steps.cache.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read Rust toolchain version
+      id: toolchain
+      shell: bash
+      run: |
+        channel=$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml | tr -d '\r')
+        if [[ -z "$channel" ]]; then
+          echo "::error::Could not read channel from rust-toolchain.toml"
+          exit 1
+        fi
+        echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+    - name: Setup Rust toolchain
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      with:
+        toolchain: ${{ steps.toolchain.outputs.channel }}
+        components: ${{ inputs.components }}
+        targets: ${{ inputs.targets }}
+
+    - name: Install huacnlee/cargo
+      if: inputs.huacnlee == 'true' && runner.os != 'Windows'
+      shell: bash
+      env:
+        VERSION: 0.103.0-6
+      run: |
+        curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh -s -- --version "$VERSION"
+        echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+
+    - name: Install huacnlee/cargo
+      if: inputs.huacnlee == 'true' && runner.os == 'Windows'
+      shell: pwsh
+      env:
+        VERSION: 0.103.0-6
+      run: |
+        $install = [scriptblock]::Create((irm https://huacnlee.github.io/cargo/install.ps1))
+        & $install -Version $env:VERSION
+        $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+        (Join-Path $cargoHome 'bin') | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+    - name: Check cargo and compute cache key
+      if: inputs.huacnlee == 'true'
+      id: key
+      shell: bash
+      env:
+        LOCKFILES: ${{ hashFiles(inputs.lockfiles) }}
+      run: |
+        command -v cargo
+        version=$(cargo -V)
+        echo "$version"
+        case "$version" in *huacnlee/cargo*) ;; *) echo "::error::cargo is not huacnlee/cargo"; exit 1 ;; esac
+        toolchain=$({ rustc -vV; echo "$version"; } | sha256sum 2>/dev/null || { rustc -vV; echo "$version"; } | shasum -a 256)
+        prefix="cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache }}-${toolchain:0:12}-"
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "key=$prefix$LOCKFILES" >> "$GITHUB_OUTPUT"
+
+    - name: Cache dependencies
+      id: cache
+      if: inputs.huacnlee == 'true' && inputs.cache != '' && github.ref == 'refs/heads/main'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/git/db/
+          ~/.cargo/targets/shared-deps/
+        key: ${{ steps.key.outputs.key }}
+
+    - name: Restore dependencies
+      if: inputs.huacnlee == 'true' && inputs.cache != '' && github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/git/db/
+          ~/.cargo/targets/shared-deps/
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.prefix }}
